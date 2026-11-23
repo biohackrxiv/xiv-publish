@@ -5,10 +5,13 @@ publications. It is written for biohackrxiv.org; the same machinery is meant to
 be generalisable to other publishing systems, so the BioHackrXiv-specific parts
 should stay in configuration and templates rather than in the core.
 
-**Status: scaffolding.** Nothing is implemented yet; the implementation language
-is **Python**. This README records what the system is for and what the existing
-pieces already do, so that the design starts from the code we have rather than
-from a blank page.
+**Status: the transport works; the publishing service does not exist yet.** What
+is implemented (in Python, `xiv_publish/`) is the deposit path: read a paper,
+create a Zenodo draft, render its DOI into the PDF, upload the PDF and the
+sources, and publish. What is not implemented is the service the README's open
+questions describe. The rest of this file records what the system is for and
+what the existing pieces already do, so that the design starts from the code we
+have rather than from a blank page.
 
 ## Background
 
@@ -87,18 +90,19 @@ settled yet:
   identifier, and needs to know what a re-render means.
 - **Does RDF stay?** JSON-LD is what the web front end consumes; the RDF/TTL
   output is only as used as its consumers.
-- **How does Python reach the renderer?** `bhxiv-gen-pdf` is Ruby and
-  `preview.biohackrxiv.org` is Ruby/Sinatra, so the seam is either a process
-  boundary (call `gen-pdf` as the preview service does) or a rewrite of the
-  renderer in Python. Calling it keeps one implementation of the header checks;
-  it also keeps a Ruby-and-texlive runtime next to the Python one.
+- **How does Python reach the renderer?** Settled for now in favour of the
+  process boundary: the transport calls `gen-pdf` (see `--render`), which keeps
+  one implementation of the header checks and the LaTeX/CiTO pipeline. It also
+  keeps a Ruby-and-texlive runtime next to the Python one, which is the price.
+  A rewrite in Python remains possible but would have to reproduce the header
+  quality checks and the filters before it is worth discussing.
 
 ## The transport, so far
 
-`xiv_publish/` holds the first piece: a paper goes into a Zenodo **draft**, and
-nothing is published. Publishing registers a DataCite DOI, and undoing it needs
-a support request once Zenodo's 30-day window has passed, so the publish action
-is not implemented at all rather than defaulted off.
+`xiv_publish/` holds the first piece: a paper goes into a Zenodo **draft**,
+which can then be published. Publishing registers a DataCite DOI and nothing
+removes it again except Zenodo's own 30-day window, so it never happens unless
+it is asked for.
 
 ```
 $ export ZENODO_TOKEN=...          # personal access token, deposit:write
@@ -110,11 +114,11 @@ created draft 24463126: https://zenodo.org/deposit/24463126
 reserved DOI (not registered until published): 10.5281/zenodo.24463126
 rendering: gen-pdf --doi 10.5281/zenodo.24463126 PAPER_DIR /tmp/xiv-publish-…/paper.pdf
 uploaded paper.pdf: 316162 bytes
-$ python -m xiv_publish publish 24463894                            # registers the DOI
-published 24463894: https://zenodo.org/records/24463894
-DOI 10.5281/zenodo.24463894 -> https://doi.org/10.5281/zenodo.24463894
-concept DOI 10.5281/zenodo.24463893 -> https://doi.org/10.5281/zenodo.24463893
-$ python -m xiv_publish show 24463894
+$ python -m xiv_publish publish 24466633                            # registers the DOI
+published 24466633: https://zenodo.org/records/24466633
+DOI 10.5281/zenodo.24466633 -> https://doi.org/10.5281/zenodo.24466633
+concept DOI 10.5281/zenodo.24466632 -> https://doi.org/10.5281/zenodo.24466632
+$ python -m xiv_publish show 24466633
 $ python -m xiv_publish delete 24463126
 $ python -m xiv_publish --sandbox draft ...                        # sandbox.zenodo.org
 ```
@@ -184,13 +188,14 @@ What it does:
   date, the opening prose as the description, the event as notes and `git_url`
   as a related identifier.  Fields the header does not carry are left out
   rather than guessed.
-* `xiv_publish/zenodo.py` is the deposit API: create a draft, PUT the file into
-  the deposition's bucket, edit metadata, delete.  The token comes from
-  `$ZENODO_TOKEN` and never from an argument — a command line is visible in
-  `ps` to every user on the box.
+* `xiv_publish/zenodo.py` is the deposit API: create a draft, upload files,
+  edit metadata, publish, delete.  The token comes from `$ZENODO_TOKEN` and
+  never from an argument — a command line is visible in `ps` to every user on
+  the box.
 
-Not done yet: publishing, versions, the DOI in the PDF, any record of what was
-deposited, and the queue the README's open questions ask about.
+Not done yet: versions (a re-render after publication must become one), a local
+record of what was deposited and when, the queue and the service the open
+questions describe, and any venue other than BioHackrXiv.
 
 ## Development
 
@@ -203,7 +208,17 @@ export PATH=$PATH:$HOME/tmp/ai-root/.guix-profile/bin
 ```
 
 The Ruby side (`bhxiv-gen-pdf`, `preview.biohackrxiv.org`) is reached through
-`gen-pdf` on `PATH`, as `preview.biohackrxiv.org/.guix-deploy` arranges today.
+`gen-pdf` on `PATH`.  For a build that has the DOI support, the previewer's Guix
+profile does:
+
+```sh
+guix package -p ~/.local/share/preview/profile \
+     -f ../preview.biohackrxiv.org/guix.scm
+export PATH=$HOME/.local/share/preview/profile/bin:$PATH   # gen-pdf, pandoc, pdflatex
+```
+
+`--gen-pdf PATH` points `draft` at a different build, which is how a renderer
+change is tried before it is released.
 
 Reasoning and history for this repository are kept in `ai-memory.sqlite`
 (gitignored, local) — see `ai-memory -C . list`, `ai-memory -C . why SYMBOL`.
