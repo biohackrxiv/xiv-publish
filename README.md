@@ -103,14 +103,78 @@ is not implemented at all rather than defaulted off.
 ```
 $ export ZENODO_TOKEN=...          # personal access token, deposit:write
 $ python -m xiv_publish draft PAPER_DIR --pdf paper.pdf --dry-run   # see the metadata
-$ python -m xiv_publish draft PAPER_DIR --pdf paper.pdf
+$ python -m xiv_publish draft PAPER_DIR --pdf paper.pdf             # upload an existing PDF
+$ python -m xiv_publish draft PAPER_DIR --render                    # render it with its DOI
+$ python -m xiv_publish draft PAPER_DIR --render --delete 24463126  # drop the old draft, start again
 created draft 24463126: https://zenodo.org/deposit/24463126
 reserved DOI (not registered until published): 10.5281/zenodo.24463126
-uploaded paper.pdf: 315052 bytes
-$ python -m xiv_publish show 24463126
+rendering: gen-pdf --doi 10.5281/zenodo.24463126 PAPER_DIR /tmp/xiv-publish-…/paper.pdf
+uploaded paper.pdf: 316162 bytes
+$ python -m xiv_publish publish 24463894                            # registers the DOI
+published 24463894: https://zenodo.org/records/24463894
+DOI 10.5281/zenodo.24463894 -> https://doi.org/10.5281/zenodo.24463894
+concept DOI 10.5281/zenodo.24463893 -> https://doi.org/10.5281/zenodo.24463893
+$ python -m xiv_publish show 24463894
 $ python -m xiv_publish delete 24463126
 $ python -m xiv_publish --sandbox draft ...                        # sandbox.zenodo.org
 ```
+
+A deposit carries the paper's sources too, not only the PDF: `paper.md`, the
+bibliography the header names, and the images the markdown uses (plus image
+files sitting next to `paper.md`) — a record that holds only a PDF cannot be
+checked or rebuilt.  `--no-source` uploads the PDF alone.
+
+The layout is `paper.pdf` at the top level and everything else under `~contrib/`:
+
+```
+paper.pdf                       316162 bytes
+~contrib/paper.md                12222 bytes
+~contrib/paper.bib                6165 bytes
+~contrib/logic-programming.png   36396 bytes
+~contrib/test.svg                80555 bytes
+```
+
+The odd name is mechanical.  The landing page a DOI resolves to lists the files
+as sorted strings and **previews the first one**, so the sources directory has to
+sort after `paper.pdf` or the preview becomes whichever image the paper happens
+to contain.  Sorting is by code point, and the first character decides:
+`.` is 46, `+` 43, `@` 64, `_` 95, `c` 99 — all before `p` (112) — while `~`
+is 126.  Of the characters after `p` only `{`, `|`, `}` and `~` are not
+letters, and `~` is the only one that needs no percent-encoding in a URL
+(RFC 3986 leaves it unreserved), so `~contrib/` it is.  `contrib/`, `_contrib/`
+and `.contrib/` all sort first and all left the PNG on the landing page.
+
+Zenodo's `files.default_preview` is the field meant to settle this, but this
+deployment accepts it without validating it (a filename that does not exist is
+taken without complaint) and then ignores it.
+
+Files are declared in one call through the InvenioRDM files API
+(`/api/records/<id>/draft/files`), because the older bucket endpoint cannot take
+a key with a directory in it at all — `PUT <bucket>/contrib/paper.md` answers
+404.
+
+`--delete ID` (repeatable) removes a draft in the same run, which is how you
+start again after a first attempt; `python -m xiv_publish delete ID …` does it
+on its own.
+
+**Publishing** is the one call that leaves a mark: `publish ID` (or `draft
+… --publish`) registers the DOI with DataCite and the record becomes public, so
+`doi.org` starts resolving.  Zenodo allows deleting the record again for 30
+days, but through its web interface — the API has no delete for a published
+record.  After that, only metadata changes through the API, and removing a
+record takes a support request.  `publish` is idempotent in the sense that
+publishing an already published record says so instead of failing; it is not
+idempotent in the sense of being safe to call blind, because a second *version*
+is a different operation entirely.
+
+`--render` is the order that matters: the DOI exists only once the draft does,
+so the draft is created first, its reserved DOI is rendered into the PDF by
+`gen-pdf --doi …` (bhxiv-gen-pdf), and that PDF is uploaded.  The record's DOI
+is then printed on the paper it belongs to.  Re-running with `--deposition ID
+--render` re-renders and replaces the file, keeping the DOI, which is tied to
+the draft.  A reserved DOI is not registered with DataCite until the record is
+published, so `doi.org` answers 404 for it and a draft can still be deleted —
+do not print a DOI into a PDF you may throw away.
 
 What it does:
 

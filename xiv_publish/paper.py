@@ -223,3 +223,58 @@ def zenodo_metadata(paper, *, publication_type=PUBLICATION_TYPE, publisher=PUBLI
             {"identifier": str(git_url), "relation": "isSupplementedBy", "scheme": "url"}
         ]
     return metadata
+
+
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".eps", ".webp"}
+
+
+def source_files(paper):
+    """The files a deposit should carry besides the rendered PDF.
+
+    A record that holds only a PDF cannot be checked or rebuilt, so the sources
+    go in as well: paper.md, the bibliography the header names, and the images
+    it uses.  Images are collected from the markdown itself (so a figure in a
+    subdirectory is found) and from image files sitting next to paper.md (so a
+    paper that includes them dynamically still ships them).  PDFs are only taken
+    from the markdown, never from the directory scan, or every deposit would
+    upload its own rendering twice.
+    """
+    found = []
+
+    def add(path):
+        path = Path(path)
+        if path.is_file() and path not in found:
+            found.append(path)
+
+    add(paper.directory / "paper.md")
+    for field in ("cito-bibliography", "bibliography"):
+        if name := paper.header.get(field):
+            add(paper.directory / str(name))
+    for reference in re.findall(r"!\[[^\]]*\]\(([^)\s]+)", paper.body):
+        if "://" in reference:
+            continue
+        add(paper.directory / reference)
+    for path in sorted(paper.directory.iterdir()):
+        if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES:
+            add(path)
+    return found
+
+
+# The record's landing page lists its files alphabetically and previews the
+# first one.  "contrib/" sorts before "paper.pdf", so with that name the preview
+# is whatever image the sources happen to contain; "sources/" sorts after it, and
+# the PDF is what a visitor sees.  Zenodo's files.default_preview would settle it
+# properly, but this deployment accepts that field without validating it (a
+# nonexistent file name is taken without complaint) and ignores it.
+SOURCES_DIR = "~contrib"
+
+
+def contribution_key(paper, path):
+    """Where a source file goes in the record: under sources/, path kept.
+
+    The landing page a DOI resolves to is the thing a reader sees first, so the
+    rendered PDF stays at the top level -- and by the name below it is also the
+    first file alphabetically, which is what decides the preview.
+    """
+    relative = Path(path).resolve().relative_to(Path(paper.directory).resolve())
+    return f"{SOURCES_DIR}/{relative.as_posix()}"

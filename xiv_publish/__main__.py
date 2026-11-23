@@ -1,28 +1,61 @@
 """Command line for the publishing transport.
 
-  python -m xiv_publish draft PAPER_DIR [--pdf FILE] [--sandbox] [--dry-run]
+  python -m xiv_publish draft PAPER_DIR [--pdf FILE | --render] [--sandbox]
+                                     [--dry-run]
   python -m xiv_publish show DEPOSITION_ID
+  python -m xiv_publish publish DEPOSITION_ID
   python -m xiv_publish delete DEPOSITION_ID
 
 `draft` reads PAPER_DIR/paper.md, creates a Zenodo draft and puts the PDF in it.
-It never publishes: publishing registers a DOI and is a separate decision (and
-in Zenodo's API a separate call, which this codebase does not implement).
+With --render the draft is created first, its reserved DOI is rendered into the
+PDF by gen-pdf (--doi), and that PDF is uploaded -- so the record's DOI is
+printed on the paper it belongs to.
+It does not publish unless asked to: `publish` is a command of its own, and
+`draft --publish` says so in so many words.  Publishing registers the DOI with
+DataCite and makes the record public; Zenodo allows deleting it again for 30
+days, but only through its web interface.
 
 The token comes from $ZENODO_TOKEN; see xiv_publish/zenodo.py for why it is not
 a command line option.
 """
 
 import argparse
+import http.client
 import json
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-from .paper import PaperError, read_paper, zenodo_metadata
+from .paper import (PaperError, contribution_key, read_paper, source_files,
+                    zenodo_metadata)
 from .zenodo import PRODUCTION, SANDBOX, Zenodo, ZenodoError
 
 
 def _client(args):
     return Zenodo(base_url=SANDBOX if args.sandbox else PRODUCTION)
+
+
+def _render_with_doi(paper, doi, gen_pdf):
+    """Render the paper with its DOI in it and return the PDF path.
+
+    The DOI is what makes a preprint citable from the moment it appears, and it
+    only exists after the draft does, so rendering comes after the deposition is
+    created.  gen-pdf is bhxiv-gen-pdf's command: this program orchestrates the
+    deposit, it does not render (see the README).
+    """
+    out = Path(tempfile.mkdtemp(prefix="xiv-publish-")) / "paper.pdf"
+    command = [gen_pdf, "--doi", doi, str(paper.directory), str(out)]
+    print("rendering:", " ".join(command))
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        tail = (result.stderr or result.stdout or "").strip().splitlines()[-5:]
+        raise PaperError(
+            f"{gen_pdf} failed with status {result.returncode}: " + " | ".join(tail)
+        )
+    if not out.exists():
+        raise PaperError(f"{gen_pdf} reported success but wrote no {out}")
+    return out
 
 
 def _pdf_path(paper, given):
@@ -38,16 +71,39 @@ def _pdf_path(paper, given):
 
 def cmd_draft(args):
     paper = read_paper(args.paper_dir)
-    pdf = _pdf_path(paper, args.pdf)
+    pdf = None
+    if not args.render:
+        try:
+            pdf = _pdf_path(paper, args.pdf)
+        except PaperError:
+            if not args.dry_run:
+                raise
+            # A dry run is about the metadata, so a missing PDF is not fatal.
+            pdf = None
     metadata = zenodo_metadata(paper)
+    sources = [] if args.no_source else source_files(paper)
     if args.dry_run:
-        json.dump({"metadata": metadata, "file": str(pdf)}, sys.stdout, indent=2)
+        json.dump(
+            {
+                "metadata": metadata,
+                "file": str(pdf) if pdf else "(to be rendered)",
+                "sources": [str(path) for path in sources],
+            },
+            sys.stdout,
+            indent=2,
+        )
         sys.stdout.write("\n")
         return 0
 
     zenodo = _client(args)
+    for stale in args.delete or []:
+        # Removing a draft has to happen before the new one is created, which is
+        # what makes this the 'start again' path rather than an extra command.
+        zenodo.delete_deposition(stale)
+        print(f"deleted draft {stale}")
     if args.deposition:
-        # Retrying after a failed upload should not leave one draft per attempt.
+        # Retrying after a failed upload should not leave one draft per attempt,
+        # and a re-render must keep the DOI, which is tied to the draft.
         deposition = zenodo.get_deposition(args.deposition)
         deposition_id = deposition["id"]
         print(f"using existing draft {deposition_id}: {zenodo.draft_url(deposition)}")
@@ -56,12 +112,28 @@ def cmd_draft(args):
         deposition = zenodo.create_deposition(metadata)
         deposition_id = deposition["id"]
         print(f"created draft {deposition_id}: {zenodo.draft_url(deposition)}")
-    if doi := zenodo.reserved_doi(deposition):
+    doi = zenodo.reserved_doi(deposition)
+    if doi:
         print(f"reserved DOI (not registered until published): {doi}")
-    name = args.name or pdf.name
+    elif args.render:
+        raise PaperError(
+            "this draft has no reserved DOI, so there is nothing to render into "
+            "the PDF"
+        )
+
+    if args.render:
+        pdf = _render_with_doi(paper, doi, args.gen_pdf or "gen-pdf")
+    else:
+        pdf = _pdf_path(paper, args.pdf)
+    name = args.name or "paper.pdf"
+    # The PDF first, at the top level, then the sources under contrib/.
+    files = [(pdf, name)] + [(path, contribution_key(paper, path)) for path in sources]
     try:
-        uploaded = zenodo.upload_file(deposition, pdf, name=name)
-        print(f"uploaded {name}: {uploaded.get('size') or pdf.stat().st_size} bytes")
+        for collected in zenodo.upload_files(deposition_id, files):
+            key = collected.get("key") or "?"
+            size = (collected.get("size") or 0) or next(
+                (path.stat().st_size for path, k in files if k == key), 0)
+            print(f"uploaded {key}: {size} bytes")
     except ZenodoError:
         print(
             f"upload failed; the empty draft {deposition_id} is still there and can "
@@ -70,6 +142,12 @@ def cmd_draft(args):
         )
         raise
     print(f"draft: {zenodo.draft_url(deposition)}")
+    if args.publish:
+        published = zenodo.publish_deposition(deposition_id)
+        doi = published.get("doi") or doi
+        print(f"published: {published.get('links', {}).get('html')}")
+        print(f"DOI {doi} -> https://doi.org/{doi}  (deletable for 30 days via "
+              f"the Zenodo web interface)")
     return 0
 
 
@@ -81,10 +159,37 @@ def cmd_show(args):
     return 0
 
 
+def cmd_publish(args):
+    zenodo = _client(args)
+    try:
+        published = zenodo.publish_deposition(args.deposition_id)
+    except ZenodoError as error:
+        if error.status != 404:
+            raise
+        # 404 from the deposit endpoint means there is no draft to publish,
+        # which is what happens when the record already is one.  Saying so is
+        # more useful than an error, and makes publishing idempotent.
+        deposition = zenodo.get_deposition(args.deposition_id)
+        if not (deposition.get("submitted") or deposition.get("state") == "done"):
+            raise
+        print(f"already published: {deposition['links'].get('html')}")
+        doi = deposition["metadata"].get("doi")
+        if doi:
+            print(f"DOI {doi} -> https://doi.org/{doi}")
+        return 0
+    doi = published.get("doi") or zenodo.reserved_doi(published)
+    print(f"published {args.deposition_id}: {published.get('links', {}).get('html')}")
+    print(f"DOI {doi} -> https://doi.org/{doi}")
+    if concept := published.get("conceptdoi"):
+        print(f"concept DOI {concept} -> https://doi.org/{concept}")
+    return 0
+
+
 def cmd_delete(args):
     zenodo = _client(args)
-    zenodo.delete_deposition(args.deposition_id)
-    print(f"deleted {args.deposition_id}")
+    for deposition_id in args.deposition_id:
+        zenodo.delete_deposition(deposition_id)
+        print(f"deleted {deposition_id}")
     return 0
 
 
@@ -104,14 +209,32 @@ def main(argv=None):
                                             "instead of creating a new one")
     draft.add_argument("--name", help="name of the file in the record "
                                       "(default: the PDF's own name)")
+    draft.add_argument("--render", action="store_true",
+                       help="render the PDF with the draft's reserved DOI in it, "
+                            "instead of uploading an existing PDF")
+    draft.add_argument("--gen-pdf", help="the gen-pdf command to render with "
+                                         "(default: gen-pdf from PATH)")
+    draft.add_argument("--delete", type=int, action="append", metavar="ID",
+                       help="delete this draft before creating the new one "
+                            "(repeatable)")
+    draft.add_argument("--publish", action="store_true",
+                       help="publish the record once the files are in: the DOI "
+                            "is registered and the record becomes public")
+    draft.add_argument("--no-source", action="store_true",
+                       help="upload only the PDF, without paper.md, the "
+                            "bibliography and the figures")
     draft.set_defaults(func=cmd_draft)
 
     show = commands.add_parser("show", help="print a deposition as JSON")
     show.add_argument("deposition_id")
     show.set_defaults(func=cmd_show)
 
-    delete = commands.add_parser("delete", help="delete a draft")
-    delete.add_argument("deposition_id")
+    publish = commands.add_parser("publish", help="publish a draft (registers the DOI)")
+    publish.add_argument("deposition_id", type=int)
+    publish.set_defaults(func=cmd_publish)
+
+    delete = commands.add_parser("delete", help="delete one or more drafts")
+    delete.add_argument("deposition_id", nargs="+")
     delete.set_defaults(func=cmd_delete)
 
     args = parser.parse_args(argv)
@@ -121,6 +244,10 @@ def main(argv=None):
         print(f"error: {error}", file=sys.stderr)
         if getattr(error, "body", None):
             print(error.body, file=sys.stderr)
+        return 1
+    except (OSError, http.client.HTTPException) as error:
+        # A dropped connection is not a crash of this program; say so plainly.
+        print(f"error: talking to Zenodo failed: {error!r}", file=sys.stderr)
         return 1
 
 
