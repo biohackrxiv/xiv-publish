@@ -1,0 +1,6 @@
+# ai-memory store: local working memory, not source.  Never commit it.
+*.sqlite
+*.sqlite-*
+
+# The topic index is derived from the store and named <store>.d/index.
+*.sqlite.d/
