@@ -1,0 +1,225 @@
+"""Reading a BioHackrXiv paper and turning it into deposit metadata.
+
+A publication is a directory holding paper.md (with a YAML header), paper.bib
+and its images; bhxiv-gen-pdf turns it into a PDF, and this module turns the
+same header into the metadata a deposit needs.  The header is the single source
+of truth for title, authors, affiliations, tags, event and date, which is why
+nothing here asks the caller for them.
+
+The mapping is intentionally conservative: fields the header does not carry are
+left out rather than guessed, because a draft can be edited but a published
+record's metadata is what the DOI points at.
+"""
+
+import datetime
+import html
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+MONTHS = {
+    name: number
+    for number, name in enumerate(
+        "January February March April May June July August September October "
+        "November December".split(),
+        start=1,
+    )
+}
+
+PUBLICATION_TYPE = "preprint"  # BioHackrXiv is a preprint service
+PUBLISHER = "BioHackrXiv"
+
+
+@dataclass
+class Paper:
+    directory: Path
+    header: dict
+    body: str
+
+    @property
+    def title(self):
+        return self.header.get("title", "").strip()
+
+    @property
+    def tags(self):
+        return [str(tag) for tag in self.header.get("tags") or []]
+
+
+class PaperError(RuntimeError):
+    pass
+
+
+def read_paper(directory):
+    """Split paper.md into its YAML header and its markdown body."""
+    directory = Path(directory)
+    paper_md = directory / "paper.md"
+    if not paper_md.exists():
+        raise PaperError(f"no paper.md in {directory}")
+    text = paper_md.read_text(encoding="utf-8")
+    if not text.startswith("---"):
+        raise PaperError(f"{paper_md} does not start with a YAML header")
+    parts = text.split("\n---", 1)
+    if len(parts) != 2:
+        raise PaperError(f"{paper_md} has no closing --- after the header")
+    header = yaml.safe_load(parts[0].lstrip("-").lstrip("\n")) or {}
+    body = parts[1].split("\n", 1)[1] if "\n" in parts[1] else ""
+    return Paper(directory=directory, header=header, body=body)
+
+
+def publication_date(header, default=None):
+    """'15 November 2022' (and a few near misses) as an ISO date string."""
+    raw = str(header.get("date") or "").strip()
+    match = re.match(r"(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", raw)
+    if match:
+        day, month, year = match.groups()
+        number = MONTHS.get(month.capitalize())
+        if number:
+            return datetime.date(int(year), number, int(day)).isoformat()
+    match = re.match(r"(\d{4})-(\d{2})-(\d{2})", raw)
+    if match:
+        return match.group(0)
+    if default:
+        return default
+    return None
+
+
+HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+
+
+def abstract(body, paragraphs=2):
+    """The opening prose of the paper, as the description of the record.
+
+    Comment blocks are dropped (papers often carry an HTML note about where the
+    source lives), as are blocks that are only a URL or markup, because the
+    description of a record should read as prose.  Text before the first heading
+    wins; when a paper opens with a heading -- and most do, "# Introduction" --
+    the prose after it is used instead, and a section called Abstract or Summary
+    is preferred over either.
+    """
+    blocks = [block.strip() for block in HTML_COMMENT.sub("", body).strip().split("\n\n")]
+    blocks = [block for block in blocks if block]
+
+    def prose(blocks):
+        chosen = []
+        for block in blocks:
+            if block.startswith("#"):
+                continue
+            if block.startswith(("```", "<", "!", "|", ">")):  # code, html, image, table
+                continue
+            if re.fullmatch(r"\S+://\S+", block):  # a bare URL
+                continue
+            chosen.append(block)
+            if len(chosen) >= paragraphs:
+                break
+        return chosen
+
+    for index, block in enumerate(blocks):
+        if re.match(r"#+\s*(abstract|summary)\b", block, re.I):
+            return "\n\n".join(prose(blocks[index + 1:])).strip()
+
+    before_first_heading = []
+    for block in blocks:
+        if block.startswith("#"):
+            break
+        before_first_heading.append(block)
+    chosen = prose(before_first_heading) or prose(blocks[1:] if blocks and blocks[0].startswith("#") else blocks)
+    if not chosen:
+        chosen = prose(blocks)
+    return "\n\n".join(chosen).strip()
+
+
+def as_html(text):
+    """Enough markdown for a Zenodo description: paragraphs, emphasis, links."""
+    paragraphs = []
+    for block in text.split("\n\n"):
+        block = " ".join(line.strip() for line in block.splitlines()).strip()
+        if not block:
+            continue
+        block = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2">\1</a>', block)
+        block = re.sub(r"[*_]([^*_]+)[*_]", r"<em>\1</em>", block)
+        paragraphs.append(f"<p>{block}</p>")
+    return "\n".join(paragraphs)
+
+
+def _plain(text):
+    """Headers carry HTML now and then: '<nobr>William&nbsp;E.&nbsp;Byrd</nobr>'."""
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", str(text)))).strip()
+
+
+def _split_name(name):
+    """'Chris Mungall' -> ('Chris', 'Mungall'); Zenodo wants family, given."""
+    parts = _plain(name).split()
+    if len(parts) == 1:
+        return "", parts[0]
+    return " ".join(parts[:-1]), parts[-1]
+
+
+def creators(header):
+    affiliations = {
+        item.get("index"): item.get("name")
+        for item in header.get("affiliations") or []
+        if isinstance(item, dict)
+    }
+    result = []
+    for author in header.get("authors") or []:
+        if not isinstance(author, dict):
+            continue
+        given, family = _split_name(author.get("name", ""))
+        name = f"{family}, {given}".strip(", ")
+        if not name:
+            continue
+        entry = {"name": name}
+        affiliation = affiliations.get(author.get("affiliation"))
+        if affiliation:
+            entry["affiliation"] = affiliation
+        if author.get("orcid"):
+            entry["orcid"] = str(author["orcid"])
+        result.append(entry)
+    return result
+
+
+def zenodo_metadata(paper, *, publication_type=PUBLICATION_TYPE, publisher=PUBLISHER,
+                    access_right="open", default_date=None):
+    """The legacy Zenodo deposit metadata for a Paper."""
+    header = paper.header
+    metadata = {
+        "title": paper.title,
+        "upload_type": "publication",
+        "publication_type": publication_type,
+        "access_right": access_right,
+        "imprint_publisher": publisher,
+    }
+    people = creators(header)
+    if people:
+        metadata["creators"] = people
+    if paper.tags:
+        metadata["keywords"] = paper.tags
+    date = publication_date(header, default=default_date)
+    if date:
+        metadata["publication_date"] = date
+    summary = abstract(paper.body)
+    if summary:
+        metadata["description"] = as_html(summary)
+
+    notes = []
+    event = header.get("biohackathon_name")
+    if event:
+        place = ", ".join(
+            str(header[field])
+            for field in ("biohackathon_location", "event")
+            if header.get(field)
+        )
+        notes.append(f"{event}" + (f" ({place})" if place else ""))
+    if header.get("group"):
+        notes.append(f"Working group: {header['group']}")
+    if notes:
+        metadata["notes"] = ". ".join(notes)
+
+    git_url = header.get("git_url")
+    if git_url:
+        metadata["related_identifiers"] = [
+            {"identifier": str(git_url), "relation": "isSupplementedBy", "scheme": "url"}
+        ]
+    return metadata

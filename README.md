@@ -93,6 +93,41 @@ settled yet:
   renderer in Python. Calling it keeps one implementation of the header checks;
   it also keeps a Ruby-and-texlive runtime next to the Python one.
 
+## The transport, so far
+
+`xiv_publish/` holds the first piece: a paper goes into a Zenodo **draft**, and
+nothing is published. Publishing registers a DataCite DOI, and undoing it needs
+a support request once Zenodo's 30-day window has passed, so the publish action
+is not implemented at all rather than defaulted off.
+
+```
+$ export ZENODO_TOKEN=...          # personal access token, deposit:write
+$ python -m xiv_publish draft PAPER_DIR --pdf paper.pdf --dry-run   # see the metadata
+$ python -m xiv_publish draft PAPER_DIR --pdf paper.pdf
+created draft 24463126: https://zenodo.org/deposit/24463126
+reserved DOI (not registered until published): 10.5281/zenodo.24463126
+uploaded paper.pdf: 315052 bytes
+$ python -m xiv_publish show 24463126
+$ python -m xiv_publish delete 24463126
+$ python -m xiv_publish --sandbox draft ...                        # sandbox.zenodo.org
+```
+
+What it does:
+
+* `xiv_publish/paper.py` reads `PAPER_DIR/paper.md`, the same YAML header
+  `bhxiv-gen-pdf` renders from, and maps it to deposit metadata: title,
+  creators (with ORCIDs and affiliations), keywords from the tags, publication
+  date, the opening prose as the description, the event as notes and `git_url`
+  as a related identifier.  Fields the header does not carry are left out
+  rather than guessed.
+* `xiv_publish/zenodo.py` is the deposit API: create a draft, PUT the file into
+  the deposition's bucket, edit metadata, delete.  The token comes from
+  `$ZENODO_TOKEN` and never from an argument — a command line is visible in
+  `ps` to every user on the box.
+
+Not done yet: publishing, versions, the DOI in the PDF, any record of what was
+deposited, and the queue the README's open questions ask about.
+
 ## Development
 
 The development environment is GNU Guix. The shared profile at

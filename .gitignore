@@ -4,3 +4,7 @@
 
 # The topic index is derived from the store and named <store>.d/index.
 *.sqlite.d/
+
+# Python bytecode, from running the transport
+__pycache__/
+*.pyc
