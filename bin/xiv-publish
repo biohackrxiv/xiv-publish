@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""xiv-publish -- the publishing transport, as a command.
+
+Called as a tool, the way bhxiv-gen-pdf's `gen-pdf' is: the preview service runs
+`xiv-publish submit DIR` and reads the JSON it prints, so the web application
+needs to know nothing about Python, this package or the Zenodo API.
+
+    xiv-publish submit PAPER_DIR [--json] [--pdf FILE | --render]
+    xiv-publish draft  PAPER_DIR ...
+    xiv-publish show | publish | delete ID
+
+The token comes from $ZENODO_TOKEN; see xiv_publish/zenodo.py for why it is
+never a command line option.
+"""
+
+import os
+import sys
+
+try:
+    from xiv_publish.__main__ import main
+except ImportError:  # running from a checkout rather than an installation
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from xiv_publish.__main__ import main
+
+if __name__ == "__main__":
+    sys.exit(main())

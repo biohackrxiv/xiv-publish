@@ -1,5 +1,6 @@
 """Command line for the publishing transport.
 
+  python -m xiv_publish submit PAPER_DIR [--json] [--pdf FILE] [--dry-run]
   python -m xiv_publish draft PAPER_DIR [--pdf FILE | --render] [--sandbox]
                                      [--dry-run]
   python -m xiv_publish show DEPOSITION_ID
@@ -27,6 +28,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .deposits import DepositIndex
 from .paper import (PaperError, contribution_key, read_paper, source_files,
                     zenodo_metadata)
 from .zenodo import PRODUCTION, SANDBOX, Zenodo, ZenodoError
@@ -46,7 +48,8 @@ def _render_with_doi(paper, doi, gen_pdf):
     """
     out = Path(tempfile.mkdtemp(prefix="xiv-publish-")) / "paper.pdf"
     command = [gen_pdf, "--doi", doi, str(paper.directory), str(out)]
-    print("rendering:", " ".join(command))
+    # stdout belongs to --json: a caller parses it.  Progress goes to stderr.
+    print("rendering:", " ".join(command), file=sys.stderr)
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
         tail = (result.stderr or result.stdout or "").strip().splitlines()[-5:]
@@ -151,6 +154,91 @@ def cmd_draft(args):
     return 0
 
 
+def cmd_submit(args):
+    """Create a record, or a version of the one this paper already has.
+
+    This is the command the preview service calls: it prints JSON, decides from
+    the deposit index whether the paper is new, renders the paper with the
+    concept DOI (which is the identifier that survives a version), and
+    publishes.  Nothing here needs a human in the loop, and nothing publishes
+    unless this command is run.
+    """
+    paper = read_paper(args.paper_dir)
+    metadata = zenodo_metadata(paper)
+    index = DepositIndex(args.index)
+    known = index.get(paper)
+    action = "version" if known else "create"
+
+    if args.dry_run:
+        json.dump(
+            {
+                "action": action,
+                "known": known,
+                "metadata": metadata,
+                "sources": [str(path) for path in ([] if args.no_source else source_files(paper))],
+            },
+            sys.stdout,
+            indent=2,
+        )
+        sys.stdout.write("\n")
+        return 0
+
+    zenodo = _client(args)
+    if known:
+        draft = zenodo.new_version(known["recid"])
+        print(f"opened a version draft of {known['concept_doi']}: {draft['id']}",
+              file=sys.stderr)
+    else:
+        draft = zenodo.create_deposition(metadata)
+        print(f"created draft {draft['id']}", file=sys.stderr)
+    draft_id = draft["id"]
+    conceptrecid = draft.get("conceptrecid") or (known or {}).get("conceptrecid")
+    if not conceptrecid:
+        raise PaperError(f"Zenodo did not say which concept record {draft_id} belongs to")
+    concept_doi = f"10.5281/zenodo.{conceptrecid}"
+
+    # The DOI printed on the paper is the concept one: it covers every version,
+    # so a re-deposit does not leave PDFs citing a superseded identifier.
+    if args.render:
+        pdf = _render_with_doi(paper, concept_doi, args.gen_pdf or "gen-pdf")
+    else:
+        pdf = _pdf_path(paper, args.pdf)
+
+    sources = [] if args.no_source else source_files(paper)
+    files = [(pdf, args.name or "paper.pdf")] + [
+        (path, contribution_key(paper, path)) for path in sources
+    ]
+    if known:
+        # The version draft inherited the previous files; the layout may differ.
+        zenodo.clear_draft_files(draft_id)
+    zenodo.upload_files(draft_id, files)
+    published = zenodo.publish_deposition(draft_id)
+
+    record_url = f"https://zenodo.org/records/{draft_id}"
+    doi = published.get("doi") or f"10.5281/zenodo.{draft_id}"
+    index.record(paper, conceptrecid=conceptrecid, recid=draft_id, doi=doi,
+                 concept_doi=concept_doi)
+    result = {
+        "action": action,
+        "record": record_url,
+        "recid": draft_id,
+        "conceptrecid": conceptrecid,
+        "concept_doi": concept_doi,
+        "doi": doi,
+        "concept_doi_url": f"https://doi.org/{concept_doi}",
+        "doi_url": f"https://doi.org/{doi}",
+        "files": [key for _, key in files],
+    }
+    if args.json:
+        json.dump(result, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        print(f"{action}ed {record_url}")
+        print(f"concept DOI {concept_doi} -> https://doi.org/{concept_doi}")
+        print(f"version DOI {doi} -> https://doi.org/{doi}")
+    return 0
+
+
 def cmd_show(args):
     zenodo = _client(args)
     deposition = zenodo.get_deposition(args.deposition_id)
@@ -228,6 +316,20 @@ def main(argv=None):
     show = commands.add_parser("show", help="print a deposition as JSON")
     show.add_argument("deposition_id")
     show.set_defaults(func=cmd_show)
+
+    submit = commands.add_parser(
+        "submit", help="create a record, or a version of the one this paper has")
+    submit.add_argument("paper_dir")
+    submit.add_argument("--render", action="store_true", default=True,
+                        help="render the paper with its concept DOI (the default)")
+    submit.add_argument("--pdf", help="upload this PDF instead of rendering")
+    submit.add_argument("--gen-pdf", help="the gen-pdf command (default: gen-pdf from PATH)")
+    submit.add_argument("--name", default="paper.pdf", help="file name in the record")
+    submit.add_argument("--no-source", action="store_true", help="upload only the PDF")
+    submit.add_argument("--index", help="the deposit index (default: $XDG_STATE_HOME/xiv-publish/deposits.json)")
+    submit.add_argument("--json", action="store_true", help="print the result as JSON")
+    submit.add_argument("--dry-run", action="store_true", help="say what would happen")
+    submit.set_defaults(func=cmd_submit)
 
     publish = commands.add_parser("publish", help="publish a draft (registers the DOI)")
     publish.add_argument("deposition_id", type=int)

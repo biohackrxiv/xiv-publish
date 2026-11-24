@@ -98,6 +98,28 @@ class Zenodo:
         style = dict(metadata, prereserve_doi=True) if prereserve_doi else dict(metadata)
         return self._json_request("POST", "/deposit/depositions", {"metadata": style})
 
+    def new_version(self, recid):
+        """Open a draft for the next version of a published record.
+
+        A published record's files cannot be changed; a version can.  The draft
+        comes back with the same conceptrecid, so the concept DOI it will keep
+        is already known before anything is uploaded.
+        """
+        return self._json_request("POST", f"{self.base_url}/records/{recid}/versions")
+
+    def clear_draft_files(self, deposition_id):
+        """Remove every file from a draft, so a re-upload starts from nothing.
+
+        Inherited files are the point: a version draft starts with the previous
+        version's files, and uploading a slightly different set on top of them
+        would leave both.
+        """
+        removed = []
+        for entry in self.draft_files(deposition_id):
+            self.delete_draft_file(deposition_id, entry["key"])
+            removed.append(entry["key"])
+        return removed
+
     def get_deposition(self, deposition_id):
         return self._json_request("GET", f"/deposit/depositions/{deposition_id}")
 
