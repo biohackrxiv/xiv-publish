@@ -3,10 +3,11 @@
 SQLite, one file under the state directory -- never in the repository, which is
 also where no secret ever lives.  Two tables:
 
-    papers     one row per paper, identified by git_url + title, carrying the
-               concept record and the concept DOI that never changes
+    papers     one row per paper, carrying the concept record, the concept DOI
+               that never changes, the git_url from the paper's header and the
+               URL the paper was actually submitted from
     versions   one row per submitted PDF: its recid, its version DOI, the
-               SHA-256 of the file and when it went in
+               SHA-256 of the file, where that submission came from and when
 
 The SHA column is the gate: UNIQUE(paper_id, pdf_sha256) is what makes "only
 deposit a PDF that changed" a property of the database rather than a check
@@ -34,6 +35,7 @@ CREATE TABLE IF NOT EXISTS papers (
     id            INTEGER PRIMARY KEY,
     key           TEXT    NOT NULL UNIQUE,
     git_url       TEXT,
+    submitted_url TEXT,
     title         TEXT    NOT NULL,
     conceptrecid  INTEGER,
     concept_doi   TEXT,
@@ -48,6 +50,7 @@ CREATE TABLE IF NOT EXISTS versions (
     pdf_sha256    TEXT    NOT NULL,
     pdf_bytes     INTEGER,
     files         TEXT,
+    submitted_from TEXT,
     submitted_at  TEXT    NOT NULL,
     UNIQUE (paper_id, pdf_sha256)
 );
@@ -60,7 +63,7 @@ def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
 
 
-def paper_key(paper):
+def paper_key(url, title):
     """A paper's identity: where it lives and what it is called.
 
     Both survive a re-render and neither is a position in a file.  A retitled
@@ -68,8 +71,25 @@ def paper_key(paper):
     as anything downstream can tell -- and the reason a title change creates a
     record instead of a version.
     """
-    material = f"{paper.header.get('git_url', '')}\n{paper.title}".encode()
-    return hashlib.sha256(material).hexdigest()[:16]
+    return hashlib.sha256(f"{url or ''}\n{title}".encode()).hexdigest()[:16]
+
+
+def candidate_keys(paper, submitted_url=None):
+    """The keys a paper may already be filed under, most authoritative first.
+
+    The URL a paper was *submitted* from is the authoritative one -- it is what
+    the submitter actually handed over, where the header's git_url is a claim by
+    the author that may be stale or point somewhere else entirely (the bundled
+    example points at the generator, not at any paper repository).  The header's
+    value is still a candidate, so a paper first deposited by zip upload and
+    later by repository URL is recognised as the same paper rather than becoming
+    a second record.
+    """
+    keys = []
+    if submitted_url:
+        keys.append(paper_key(submitted_url, paper.title))
+    keys.append(paper_key(paper.header.get("git_url"), paper.title))
+    return list(dict.fromkeys(keys))
 
 
 def file_sha256(path):
@@ -81,16 +101,40 @@ def file_sha256(path):
 
 
 class Store:
-    def __init__(self, path=None):
+    @staticmethod
+    def default_path(sandbox=False):
+        """Where the database lives; sandbox.zenodo.org gets its own.
+
+        Record ids are per deployment, so one file for both would let a sandbox
+        submission answer a production one (and vice versa) from a recid that
+        means something else there.
+        """
+        state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+        name = "submissions-sandbox.sqlite" if sandbox else "submissions.sqlite"
+        return Path(state) / "xiv-publish" / name
+
+    def __init__(self, path=None, sandbox=False):
         if path is None:
-            state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-            path = Path(state) / "xiv-publish" / "submissions.sqlite"
+            path = self.default_path(sandbox=sandbox)
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(self.path), timeout=30)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        self._add_missing_columns()
         self._import_json_index()
+
+    def _add_missing_columns(self):
+        """Columns added after a database was made; CREATE TABLE IF NOT EXISTS
+        leaves an older file alone."""
+        for table, column, kind in (
+            ("papers", "submitted_url", "TEXT"),
+            ("versions", "submitted_from", "TEXT"),
+        ):
+            present = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
+            if column not in present:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        self.db.commit()
 
     def close(self):
         self.db.close()
@@ -135,6 +179,14 @@ class Store:
         row = self.db.execute("SELECT * FROM papers WHERE key = ?", (key,)).fetchone()
         return dict(row) if row else None
 
+    def find(self, keys):
+        """The first paper filed under any of these keys, or None."""
+        for key in keys:
+            found = self.paper(key)
+            if found:
+                return found
+        return None
+
     def version_with_sha(self, paper_id, sha256):
         row = self.db.execute(
             "SELECT * FROM versions WHERE paper_id = ? AND pdf_sha256 = ?",
@@ -163,25 +215,28 @@ class Store:
 
     # -- writing -----------------------------------------------------------
 
-    def record_paper(self, paper, *, conceptrecid, concept_doi):
-        key = paper_key(paper)
+    def record_paper(self, paper, *, conceptrecid, concept_doi, submitted_url=None, key=None):
+        key = key or paper_key(submitted_url or paper.header.get("git_url"), paper.title)
         self.db.execute(
-            "INSERT INTO papers (key, git_url, title, conceptrecid, concept_doi,"
-            " created_at) VALUES (?, ?, ?, ?, ?, ?)"
+            "INSERT INTO papers (key, git_url, submitted_url, title, conceptrecid,"
+            " concept_doi, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT(key) DO UPDATE SET conceptrecid = excluded.conceptrecid,"
-            " concept_doi = excluded.concept_doi, title = excluded.title",
-            (key, paper.header.get("git_url"), paper.title, conceptrecid, concept_doi, now()),
+            " concept_doi = excluded.concept_doi, title = excluded.title,"
+            " submitted_url = coalesce(excluded.submitted_url, papers.submitted_url)",
+            (key, paper.header.get("git_url"), submitted_url, paper.title,
+             conceptrecid, concept_doi, now()),
         )
         self.db.commit()
         return self.paper(key)
 
-    def record_version(self, paper_id, *, recid, doi, pdf_sha256, pdf_bytes=None, files=None):
+    def record_version(self, paper_id, *, recid, doi, pdf_sha256, pdf_bytes=None,
+                       files=None, submitted_from=None):
         """Add a submitted PDF.  Raises sqlite3.IntegrityError if it is a repeat."""
         self.db.execute(
             "INSERT INTO versions (paper_id, recid, doi, pdf_sha256, pdf_bytes, files,"
-            " submitted_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            " submitted_from, submitted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (paper_id, recid, doi, pdf_sha256, pdf_bytes,
-             json.dumps(files) if files is not None else None, now()),
+             json.dumps(files) if files is not None else None, submitted_from, now()),
         )
         self.db.commit()
         return self.version_with_sha(paper_id, pdf_sha256)

@@ -31,7 +31,7 @@ from pathlib import Path
 
 from .paper import (PaperError, contribution_key, read_paper, source_files,
                     zenodo_metadata)
-from .store import Store, file_sha256, paper_key
+from .store import Store, candidate_keys, file_sha256, paper_key
 from .zenodo import PRODUCTION, SANDBOX, Zenodo, ZenodoError
 
 
@@ -166,16 +166,21 @@ def cmd_submit(args):
     """
     paper = read_paper(args.paper_dir)
     metadata = zenodo_metadata(paper)
-    store = Store(args.store)
-    key = paper_key(paper)
-    known = store.paper(key)
+    store = Store(args.store, sandbox=args.sandbox)
+    keys = candidate_keys(paper, args.repo_url)
+    known = store.find(keys)
     concept_doi = known["concept_doi"] if known else None
+    # What this submission came from, recorded with the version: the URL the
+    # submitter handed over, or a label saying it arrived some other way.
+    submitted_from = args.repo_url or args.source or str(Path(args.paper_dir).parent)
 
     if args.dry_run:
         json.dump(
             {
                 "action": "version" if known else "create",
                 "known": known,
+                "keys": keys,
+                "submitted_from": submitted_from,
                 "concept_doi": concept_doi,
                 "metadata": metadata,
                 "sources": [str(path) for path in ([] if args.no_source else source_files(paper))],
@@ -250,12 +255,20 @@ def cmd_submit(args):
     published = zenodo.publish_deposition(draft_id)
 
     doi = published.get("doi") or f"10.5281/zenodo.{draft_id}"
-    record = store.record_paper(paper, conceptrecid=published.get("conceptrecid")
-                               or int(concept_doi.rsplit(".", 1)[1]),
-                               concept_doi=concept_doi)
+    record = store.record_paper(
+        paper,
+        conceptrecid=published.get("conceptrecid") or int(concept_doi.rsplit(".", 1)[1]),
+        concept_doi=concept_doi,
+        submitted_url=args.repo_url,
+        # An existing row keeps its key; a new one is filed under the
+        # authoritative URL, which is the submitted one when there is one.
+        key=known["key"] if known else None,
+    )
     try:
         store.record_version(record["id"], recid=draft_id, doi=doi, pdf_sha256=sha256,
-                             pdf_bytes=pdf.stat().st_size, files=[key for _, key in files])
+                             pdf_bytes=pdf.stat().st_size,
+                             files=[key for _, key in files],
+                             submitted_from=submitted_from)
     except Exception as error:  # IntegrityError: another process recorded this PDF
         print(f"warning: could not record this version: {error}", file=sys.stderr)
 
@@ -373,6 +386,13 @@ def main(argv=None):
     submit.add_argument("--gen-pdf", help="the gen-pdf command (default: gen-pdf from PATH)")
     submit.add_argument("--name", default="paper.pdf", help="file name in the record")
     submit.add_argument("--no-source", action="store_true", help="upload only the PDF")
+    submit.add_argument("--repo-url", help="the repository URL this submission "
+                                          "came from; it is the authoritative address "
+                                          "of the paper and is recorded with the "
+                                          "version")
+    submit.add_argument("--source", help="a label for where the submission came "
+                                        "from, when it was not a repository URL "
+                                        "(e.g. 'zip:paper.zip')")
     submit.add_argument("--store", help="the submissions database "
                                         "(default: $XDG_STATE_HOME/xiv-publish/submissions.sqlite)")
     submit.add_argument("--json", action="store_true", help="print the result as JSON")

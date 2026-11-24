@@ -5,13 +5,15 @@ publications. It is written for biohackrxiv.org; the same machinery is meant to
 be generalisable to other publishing systems, so the BioHackrXiv-specific parts
 should stay in configuration and templates rather than in the core.
 
-**Status: the transport works; the publishing service does not exist yet.** What
-is implemented (in Python, `xiv_publish/`) is the deposit path: read a paper,
-create a Zenodo draft, render its DOI into the PDF, upload the PDF and the
-sources, and publish. What is not implemented is the service the README's open
-questions describe. The rest of this file records what the system is for and
-what the existing pieces already do, so that the design starts from the code we
-have rather than from a blank page.
+**Status: the transport works and the preview service has a Submit button; the
+publishing service does not exist yet.**  What is implemented (in Python,
+`xiv_publish/`) is the deposit path end to end: read a paper, decide from a local
+database whether it is new, render its concept DOI into the PDF, upload the PDF
+and its sources, publish, and refuse to deposit a PDF that has not changed.  What
+is not implemented is the reviewer, the authors owning their deposits, and the
+service the open questions below describe.  The rest of this file records what
+the system is for and what the existing pieces already do, so that the design
+starts from the code we have rather than from a blank page.
 
 ## Background
 
@@ -21,12 +23,27 @@ for the paper: title, authors with ORCIDs, affiliations with ROR ids and indices
 tags, event, date and the CiTO bibliography. The current stack is four
 repositories:
 
-| repository | what it does |
-|---|---|
-| [`preview.biohackrxiv.org`](../preview.biohackrxiv.org) | the preview service: `POST /gen-pdf` takes an uploaded zip or a repository URL, stages it under `/tmp/<uuid>`, finds `**/paper.md`, renders it and redirects to `/papers/<uuid>/paper.pdf`, which nginx serves from `public/papers`. Also runs one self-test at boot. |
-| [`bhxiv-gen-pdf`](../bhxiv-gen-pdf) | the renderer: `bin/gen-pdf [--debug] DIR [OUT.pdf]` parses the YAML header through `lib/bhxiv/markdown`, applies the quality checks that turn a malformed header into a readable error, and renders with pandoc + LaTeX using `resources/biohackrxiv/` (LaTeX template, CSL styles, CiTO Lua filters). |
-| [`bhxiv-metadata`](../bhxiv-metadata) | metadata: `bin/biohackr2json-ld.rb` turns `paper.md` headers into JSON-LD, `bin/biohackr2rdf.rb` into RDF/TTL, `etc/{events,papers}.yaml` are the catalogues, and `web/` serves a small JSON API. |
-| [`bhxiv-publication-template`](../bhxiv-publication-template), [`submission-templates`](../submission-templates) | the skeleton repositories authors copy; the template ships a GitHub workflow that builds the PDF in CI. |
+| repository                                           | role                                  |
+|:----------------------------------------------------|:--------------------------------------|
+| `preview.biohackrxiv.org`                            | the preview service (Sinatra + nginx) |
+| `bhxiv-gen-pdf`                                      | the renderer (pandoc + LaTeX)         |
+| `bhxiv-metadata`                                     | the catalogue (JSON-LD, RDF)          |
+| `bhxiv-publication-template`, `submission-templates` | the skeletons authors copy            |
+
+* `preview.biohackrxiv.org` — `POST /gen-pdf` takes an uploaded zip or a
+  repository URL, stages it under `/tmp/<uuid>`, finds `**/paper.md`, renders it
+  and redirects to the PDF, which nginx serves from `public/papers`.  It also
+  renders one example at boot as a self-test.
+* `bhxiv-gen-pdf` — `bin/gen-pdf [--debug] [--doi DOI] DIR [OUT.pdf]` parses the
+  YAML header through `lib/bhxiv/markdown`, turns a malformed header into a
+  readable error, and renders with pandoc, the LaTeX template, the CSL style and
+  the CiTO Lua filters in `resources/biohackrxiv/`.
+* `bhxiv-metadata` — `bin/biohackr2json-ld.rb` turns headers into JSON-LD,
+  `bin/biohackr2rdf.rb` into RDF/TTL, `etc/{events,papers}.yaml` are the
+  catalogues, `papers/` caches every `paper.md`, and `web/` serves a small JSON
+  API.
+* the two template repositories are what an author starts from; the publication
+  template ships a GitHub workflow that builds the PDF in CI.
 
 Three properties of that stack are what a next generation system has to keep:
 
@@ -84,10 +101,13 @@ settled yet:
 - **What is venue-specific?** Event names, templates, CSL styles, logos and
   header requirements differ per venue; the boundary between "configuration and
   templates" and "core" is the whole generalisation question.
-- **How are records kept?** Today `bhxiv-metadata` caches every `paper.md` and
-  `preview.biohackrxiv.org` keeps every PDF it ever generated, neither with an
-  identifier that is stable across a re-render. A publishing system needs that
-  identifier, and needs to know what a re-render means.
+- **How are records kept?** Partly answered: the transport keeps a SQLite
+  database of papers and submitted versions, keyed by the paper's `git_url` and
+  title, with the PDF checksum as the gate. What is still open is whether that
+  belongs to the service rather than to the transport, how a record that was
+  deposited outside BioHackrXiv is adopted, and what a *retitled* paper is — a
+  different key, so a different record, which is honest but not always what an
+  author means.
 - **Does RDF stay?** JSON-LD is what the web front end consumes; the RDF/TTL
   output is only as used as its consumers.
 - **How does Python reach the renderer?** Settled for now in favour of the
@@ -99,128 +119,212 @@ settled yet:
 
 ## The transport, so far
 
-`xiv_publish/` holds the first piece: a paper goes into a Zenodo **draft**,
-which can then be published. Publishing registers a DataCite DOI and nothing
-removes it again except Zenodo's own 30-day window, so it never happens unless
-it is asked for.
+`xiv-publish` is a command, the way `bhxiv-gen-pdf`'s `gen-pdf` is one.  The
+preview service runs it and reads the JSON it prints, so the web application
+needs to know nothing about Python, this package or the Zenodo API.
 
 ```
-$ export ZENODO_TOKEN=...          # personal access token, deposit:write
-$ python -m xiv_publish draft PAPER_DIR --pdf paper.pdf --dry-run   # see the metadata
-$ python -m xiv_publish draft PAPER_DIR --pdf paper.pdf             # upload an existing PDF
-$ python -m xiv_publish draft PAPER_DIR --render                    # render it with its DOI
-$ python -m xiv_publish draft PAPER_DIR --render --delete 24463126  # drop the old draft, start again
-created draft 24463126: https://zenodo.org/deposit/24463126
-reserved DOI (not registered until published): 10.5281/zenodo.24463126
-rendering: gen-pdf --doi 10.5281/zenodo.24463126 PAPER_DIR /tmp/xiv-publish-…/paper.pdf
-uploaded paper.pdf: 316162 bytes
-$ python -m xiv_publish publish 24466633                            # registers the DOI
-published 24466633: https://zenodo.org/records/24466633
-DOI 10.5281/zenodo.24466633 -> https://doi.org/10.5281/zenodo.24466633
-concept DOI 10.5281/zenodo.24466632 -> https://doi.org/10.5281/zenodo.24466632
-$ python -m xiv_publish show 24466633
-$ python -m xiv_publish delete 24463126
-$ python -m xiv_publish --sandbox draft ...                        # sandbox.zenodo.org
+$ export ZENODO_TOKEN=...                   # personal access token, deposit:write
+$ xiv-publish submit PAPER_DIR --repo-url https://github.com/me/my-paper --json
 ```
 
-A deposit carries the paper's sources too, not only the PDF: `paper.md`, the
-bibliography the header names, and the images the markdown uses (plus image
-files sitting next to `paper.md`) — a record that holds only a PDF cannot be
-checked or rebuilt.  `--no-source` uploads the PDF alone.
+`submit` decides everything: a first submission creates a record, a later one
+publishes a new version of the same record, and an identical PDF is answered
+without touching the network.  It prints a JSON object on stdout and its
+progress on stderr, because a caller parses stdout:
 
-The layout is `paper.pdf` at the top level and everything else under `~contrib/`:
+```json
+{
+  "action": "version",
+  "record": "https://zenodo.org/records/24492518",
+  "recid": 24492518,
+  "conceptrecid": 24466632,
+  "concept_doi": "10.5281/zenodo.24466632",
+  "doi": "10.5281/zenodo.24492518",
+  "sha256": "3fe31cb0…",
+  "files": ["paper.pdf", "~contrib/paper.md", "…"]
+}
+```
+
+`action` is `create`, `version`, or `unchanged` — the last one when this exact
+PDF is already deposited, which is the answer a second click gets.
+
+`--repo-url` is the address the paper was **submitted** from, and it is the
+authoritative one: it is what the submitter actually handed over, where the
+`git_url` in the paper's own header is a claim the author can leave stale (the
+bundled example points at the generator, not at any paper repository).  It is
+recorded with the version, so the database can always say where a deposit came
+from, and it is the first key a later submission is looked up by.  The header's
+`git_url` remains a fallback key, so a paper that arrives by another route is
+still recognised instead of becoming a second record.  `--source` labels a
+submission that is not from a repository at all (a zip, a working directory).
+
+The verbs for working by hand are the ones that came first, and they still exist
+because a draft is the place to look at a record before it is public:
 
 ```
-paper.pdf                       316162 bytes
-~contrib/paper.md                12222 bytes
-~contrib/paper.bib                6165 bytes
-~contrib/logic-programming.png   36396 bytes
-~contrib/test.svg                80555 bytes
+$ xiv-publish draft PAPER_DIR --dry-run                  # the metadata, no API calls
+$ xiv-publish draft PAPER_DIR --render                   # draft + PDF with its DOI
+$ xiv-publish draft PAPER_DIR --render --delete 24463126  # start again, drop the old draft
+$ xiv-publish publish DEPOSITION_ID                      # publish that draft
+$ xiv-publish show DEPOSITION_ID                         # the deposition as JSON
+$ xiv-publish delete DEPOSITION_ID …                     # drafts only
+$ xiv-publish --sandbox submit PAPER_DIR                 # sandbox.zenodo.org
 ```
 
-The odd name is mechanical.  The landing page a DOI resolves to lists the files
-as sorted strings and **previews the first one**, so the sources directory has to
-sort after `paper.pdf` or the preview becomes whichever image the paper happens
-to contain.  Sorting is by code point, and the first character decides:
-`.` is 46, `+` 43, `@` 64, `_` 95, `c` 99 — all before `p` (112) — while `~`
-is 126.  Of the characters after `p` only `{`, `|`, `}` and `~` are not
+### What a deposit contains
+
+`paper.pdf` at the top level and everything else under `~contrib/`:
+
+```
+paper.pdf                      316162 bytes
+~contrib/paper.md               12222 bytes
+~contrib/paper.bib               6165 bytes
+~contrib/logic-programming.png  36396 bytes
+~contrib/test.svg               80555 bytes
+```
+
+A record that holds only a PDF cannot be checked or rebuilt, so the sources go
+in too: `paper.md`, the bibliography the header names, the images the markdown
+uses, and image files sitting next to `paper.md`.  `--no-source` uploads the PDF
+alone.
+
+The odd directory name is mechanical.  The landing page a DOI resolves to lists
+the files as sorted strings and **previews the first one**, so the sources
+directory has to sort after `paper.pdf` or the preview becomes whichever image
+the paper happens to contain.  Sorting is by code point and the first character
+decides: `.` is 46, `+` 43, `@` 64, `_` 95, `c` 99 — all before `p` (112) —
+while `~` is 126.  Of the characters after `p` only `{`, `|`, `}` and `~` are not
 letters, and `~` is the only one that needs no percent-encoding in a URL
 (RFC 3986 leaves it unreserved), so `~contrib/` it is.  `contrib/`, `_contrib/`
 and `.contrib/` all sort first and all left the PNG on the landing page.
-
 Zenodo's `files.default_preview` is the field meant to settle this, but this
 deployment accepts it without validating it (a filename that does not exist is
 taken without complaint) and then ignores it.
 
-`submit` is the verb the preview service calls, and it is where the state lives:
-
-* **One SQLite file** at `$XDG_STATE_HOME/xiv-publish/submissions.sqlite` (never
-  in a repository) with two tables — `papers` (one row per `git_url` + title,
-  carrying the concept record and the concept DOI) and `versions` (one row per
-  submitted PDF: recid, version DOI, SHA-256, when).  Zenodo cannot answer "does
-  this paper have a record", so this is the only thing that knows.
-* **Only a changed PDF is deposited.** `UNIQUE(paper_id, pdf_sha256)` makes that
-  a property of the database rather than a check somebody remembers: an
-  unchanged PDF is answered from the store without a single call to Zenodo, and
-  two processes submitting the same file cannot both win.
-* **No locks.** SQLite serialises its own writers, WAL lets the web application
-  read while a submission is in flight, and the constraints above are what
-  prevents duplicates — an advisory lock around a network call would only make
-  the wait longer.
-
-For that gate to mean anything the PDF has to be reproducible, which it was not:
-pdfTeX stamps `/CreationDate`, `/ModDate` and a trailer `/ID` from the clock and
-records the temporary file name of every included image.  `bhxiv-gen-pdf` now
-sets `SOURCE_DATE_EPOCH` from the paper's own `date:` header, suppresses the
-`/PTEX.*` entries and lets pdfTeX derive the `/ID` from the content, so the same
-paper and DOI give byte-identical PDFs on any day, in any directory — and a
-different paper or DOI gives a different checksum.  A renderer change also
-changes the checksum, so it reads as a new version, which is the honest answer.
-
 Files are declared in one call through the InvenioRDM files API
 (`/api/records/<id>/draft/files`), because the older bucket endpoint cannot take
 a key with a directory in it at all — `PUT <bucket>/contrib/paper.md` answers
-404.
+404 — and because the declaration order is what the listing keeps.
 
-`--delete ID` (repeatable) removes a draft in the same run, which is how you
-start again after a first attempt; `python -m xiv_publish delete ID …` does it
-on its own.
+### State: one SQLite file, and a checksum for a gate
 
-**Publishing** is the one call that leaves a mark: `publish ID` (or `draft
-… --publish`) registers the DOI with DataCite and the record becomes public, so
-`doi.org` starts resolving.  Zenodo allows deleting the record again for 30
-days, but through its web interface — the API has no delete for a published
-record.  After that, only metadata changes through the API, and removing a
-record takes a support request.  `publish` is idempotent in the sense that
-publishing an already published record says so instead of failing; it is not
-idempotent in the sense of being safe to call blind, because a second *version*
-is a different operation entirely.
+`$XDG_STATE_HOME/xiv-publish/submissions.sqlite` — and a separate
+`submissions-sandbox.sqlite` when talking to sandbox.zenodo.org, because record
+ids are per deployment — never in a repository, with two tables:
 
-`--render` is the order that matters: the DOI exists only once the draft does,
-so the draft is created first, its reserved DOI is rendered into the PDF by
-`gen-pdf --doi …` (bhxiv-gen-pdf), and that PDF is uploaded.  The record's DOI
-is then printed on the paper it belongs to.  Re-running with `--deposition ID
---render` re-renders and replaces the file, keeping the DOI, which is tied to
-the draft.  A reserved DOI is not registered with DataCite until the record is
-published, so `doi.org` answers 404 for it and a draft can still be deleted —
-do not print a DOI into a PDF you may throw away.
+```
+papers     key (sha256 of the authoritative URL + title | UNIQUE), the git_url
+           from the header, the URL it was submitted from, the title, the
+           concept recid, the concept DOI that never changes, created_at
+versions   paper_id, recid | UNIQUE, version DOI, pdf_sha256 | UNIQUE with
+           paper_id, byte size, the file keys, submitted_from, submitted_at
+```
 
-What it does:
+Identity is the URL plus the title, so a paper's record follows it as long as one
+of them holds: `submit` looks the paper up under the submitted URL first and the
+header's `git_url` second, and a retitled paper is a different key — honest, since
+nothing downstream can tell that it is the same paper.
+
+Zenodo cannot answer "does this paper already have a record" — the deposit API
+knows records, not papers, and searching by title would be a guess about
+somebody else's metadata — so this file is the only thing that knows.
+
+**Only a changed PDF is deposited.**  `submit` renders the paper, hashes the PDF
+and asks the store first; an unchanged one is answered from the database without
+a single call to Zenodo.  The guarantee is `UNIQUE(paper_id, pdf_sha256)`: two
+processes racing on the same file cannot both insert, and the loser sees an
+`IntegrityError` instead of a duplicate version.
+
+**There are no locks.**  SQLite serialises its own writers, WAL lets the web
+application read while a submission is in flight, and the constraint above is
+what prevents duplicates — an advisory lock around a network call would only
+make the wait longer.
+
+For that gate to mean anything the PDF has to be reproducible, which it was not:
+pdfTeX stamps `/CreationDate`, `/ModDate` and a trailer `/ID` from the clock, and
+records the temporary file name of every included image.  `bhxiv-gen-pdf` now
+takes the date from the paper's own header, sets `SOURCE_DATE_EPOCH`, suppresses
+the `/PTEX.*` entries and lets pdfTeX derive the `/ID` from the content, so the
+same paper and DOI give byte-identical PDFs on any day, in any directory, from
+any build.  A different paper or DOI gives a different checksum; so does a
+change to the renderer, which reads as a new version and is the honest answer.
+
+### Where this state belongs
+
+Recorded because it is a decision rather than an accident: the database sits in
+the *transport* today, so the tool remembers something and a command-line run
+shares the service's history (with `--store` as the only way to separate two
+callers).  The intended split is the other way round — the preview service owns
+the database and tells the tool what it needs to know (which concept record,
+which recids, which checksums), leaving `xiv-publish` a function of its
+arguments with no state of its own.
+
+What keeps part of the gate in the tool even then is that only the tool renders
+the PDF that will actually be deposited (the preview the service holds has no DOI
+in it), so only the tool can say what its checksum is.  The comparison can still
+live with the caller: it passes the checksums already deposited and the tool
+answers "unchanged" without touching Zenodo.
+
+### Publishing, versions and the DOI
+
+**Publishing** is the one call that leaves a mark: it registers the DOI with
+DataCite and makes the record public, so `doi.org` starts resolving.  Zenodo
+allows deleting the record again for 30 days, but only through its web
+interface — the API has no delete for a published record, and the edit window it
+does offer locks the files rather than unlocking them.  After that, removing a
+record takes a support request.
+
+**A re-deposit is a version, and a version renames the identifier.**  A
+published record's files cannot be changed, so `submit` opens
+`POST /api/records/<recid>/versions`, which keeps the concept record and mints a
+new version DOI on publish.  Which is why the DOI printed in the PDF is the
+**concept** one, `10.5281/zenodo.<conceptrecid>`: it is known as soon as the
+draft exists and never changes, so a re-deposit cannot leave a PDF citing a
+superseded identifier.  The version DOI belongs in the record, not on the paper.
+
+The order matters: for a new paper the draft comes first (its `conceptrecid` is
+what the DOI is made of), then `gen-pdf --doi <concept DOI>` renders it, then the
+files go up, then it is published.  For a known paper the concept DOI is in the
+store, so the PDF can be rendered and hashed before anything is sent to Zenodo —
+which is what makes the unchanged case free.  A reserved DOI is not registered
+until the record is published, so `doi.org` answers 404 for it and a draft can
+still be deleted: do not print a DOI into a PDF you may throw away.
+
+`publish` of an already published record answers 404 from the deposit endpoint,
+which is reported as "already published" rather than as an error.  The endpoint
+also drops the connection now and then while the publish it accepted goes ahead,
+so `publish_deposition()` retries and re-reads the deposition before trying
+again.
+
+### Modules
 
 * `xiv_publish/paper.py` reads `PAPER_DIR/paper.md`, the same YAML header
-  `bhxiv-gen-pdf` renders from, and maps it to deposit metadata: title,
-  creators (with ORCIDs and affiliations), keywords from the tags, publication
-  date, the opening prose as the description, the event as notes and `git_url`
-  as a related identifier.  Fields the header does not carry are left out
-  rather than guessed.
+  `bhxiv-gen-pdf` renders from, and maps it to deposit metadata: title, creators
+  (with ORCIDs and affiliations), keywords from the tags, publication date, the
+  opening prose as the description, the event as notes and `git_url` as a
+  related identifier.  Fields the header does not carry are left out rather than
+  guessed.  It also names the source files and their `~contrib/` keys.
 * `xiv_publish/zenodo.py` is the deposit API: create a draft, upload files,
-  edit metadata, publish, delete.  The token comes from `$ZENODO_TOKEN` and
-  never from an argument — a command line is visible in `ps` to every user on
-  the box.
+  edit metadata, open a version, publish, delete, and reserve DOIs.  The token
+  comes from `$ZENODO_TOKEN` and never from an argument — a command line is
+  visible in `ps` to every user on the box.
+* `xiv_publish/store.py` is the submissions database described above.
+* `xiv_publish/__main__.py` is the command line, and `bin/xiv-publish` is what a
+  caller runs.
 
-Not done yet: versions (a re-render after publication must become one), a local
-record of what was deposited and when, the queue and the service the open
-questions describe, and any venue other than BioHackrXiv.
+### Not done yet
+
+* **The reviewer.**  The proposal is that a submission emails a reviewer and
+  that their decision is recorded; nothing of that exists, and the store has no
+  column for it.
+* **Authors with their own token.**  Today whoever can reach the preview service
+  deposits into the account whose token the service runs with.  Letting authors
+  deposit into their own account is an authentication problem (their token, or
+  OAuth), not a deposit one.
+* **Versions of a record that was published elsewhere**, a retention policy for
+  the store and for the preview service's staging directories, a queue, and the
+  service the open questions below describe.
 
 ## Development
 
@@ -232,18 +336,26 @@ typst, unzip and universal-ctags:
 export PATH=$PATH:$HOME/tmp/ai-root/.guix-profile/bin
 ```
 
-The Ruby side (`bhxiv-gen-pdf`, `preview.biohackrxiv.org`) is reached through
-`gen-pdf` on `PATH`.  For a build that has the DOI support, the previewer's Guix
-profile does:
+Run it from a checkout without installing anything:
 
 ```sh
-guix package -p ~/.local/share/preview/profile \
-     -f ../preview.biohackrxiv.org/guix.scm
-export PATH=$HOME/.local/share/preview/profile/bin:$PATH   # gen-pdf, pandoc, pdflatex
+./bin/xiv-publish submit PAPER_DIR --dry-run     # needs python3 + pyyaml on PATH
 ```
 
-`--gen-pdf PATH` points `draft` at a different build, which is how a renderer
-change is tried before it is released.
+`submit` and `draft --render` call `gen-pdf` from `PATH`, so a working renderer
+is needed for those; `--pdf` skips rendering.  The previewer's Guix profile
+installs this package next to `gen-pdf`, `pandoc` and `pdflatex`:
+
+```sh
+guix package -p ~/.local/share/preview/profile -f ../preview.biohackrxiv.org/guix.scm
+export PATH=$HOME/.local/share/preview/profile/bin:$PATH
+```
+
+While this repository has no remote, that profile is built with
+`--with-source=xiv-publish=$PWD` — otherwise the pinned `xiv-publish` package
+(from wherever it is published) would be the one that runs.  `--gen-pdf PATH`
+points the transport at a different renderer build, which is how a change to
+`bhxiv-gen-pdf` is tried before it is released.
 
 Reasoning and history for this repository are kept in `ai-memory.sqlite`
 (gitignored, local) — see `ai-memory -C . list`, `ai-memory -C . why SYMBOL`.
