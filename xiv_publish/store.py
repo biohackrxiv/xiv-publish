@@ -1,0 +1,187 @@
+"""Which paper is which record, and which PDF has already been deposited.
+
+SQLite, one file under the state directory -- never in the repository, which is
+also where no secret ever lives.  Two tables:
+
+    papers     one row per paper, identified by git_url + title, carrying the
+               concept record and the concept DOI that never changes
+    versions   one row per submitted PDF: its recid, its version DOI, the
+               SHA-256 of the file and when it went in
+
+The SHA column is the gate: UNIQUE(paper_id, pdf_sha256) is what makes "only
+deposit a PDF that changed" a property of the database rather than a check
+somebody remembers to run.  Two processes that submit the same PDF at the same
+time cannot both win, and one that loses gets an IntegrityError instead of a
+second Zenodo version.
+
+There is no locking here on purpose.  SQLite serialises its own writers, WAL
+lets the reader in the web application look while a submission is in flight, and
+the constraints above are what actually prevents duplicates -- an advisory lock
+around a network call would only make the wait longer.
+"""
+
+import datetime
+import hashlib
+import json
+import os
+import sqlite3
+from pathlib import Path
+
+SCHEMA = """
+PRAGMA journal_mode = WAL;
+
+CREATE TABLE IF NOT EXISTS papers (
+    id            INTEGER PRIMARY KEY,
+    key           TEXT    NOT NULL UNIQUE,
+    git_url       TEXT,
+    title         TEXT    NOT NULL,
+    conceptrecid  INTEGER,
+    concept_doi   TEXT,
+    created_at    TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS versions (
+    id            INTEGER PRIMARY KEY,
+    paper_id      INTEGER NOT NULL REFERENCES papers(id),
+    recid         INTEGER NOT NULL UNIQUE,
+    doi           TEXT    NOT NULL,
+    pdf_sha256    TEXT    NOT NULL,
+    pdf_bytes     INTEGER,
+    files         TEXT,
+    submitted_at  TEXT    NOT NULL,
+    UNIQUE (paper_id, pdf_sha256)
+);
+
+CREATE INDEX IF NOT EXISTS versions_by_paper ON versions(paper_id, id);
+"""
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def paper_key(paper):
+    """A paper's identity: where it lives and what it is called.
+
+    Both survive a re-render and neither is a position in a file.  A retitled
+    paper is a different key, which is honest -- it is a different paper as far
+    as anything downstream can tell -- and the reason a title change creates a
+    record instead of a version.
+    """
+    material = f"{paper.header.get('git_url', '')}\n{paper.title}".encode()
+    return hashlib.sha256(material).hexdigest()[:16]
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for block in iter(lambda: source.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+class Store:
+    def __init__(self, path=None):
+        if path is None:
+            state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+            path = Path(state) / "xiv-publish" / "submissions.sqlite"
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(str(self.path), timeout=30)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+        self._import_json_index()
+
+    def close(self):
+        self.db.close()
+
+    # -- migration from the JSON index this replaced ------------------------
+
+    def _import_json_index(self):
+        legacy = self.path.with_name("deposits.json")
+        if not legacy.exists():
+            return
+        with open(legacy, encoding="utf-8") as source:
+            entries = json.load(source)
+        imported = 0
+        for key, entry in entries.items():
+            if self.paper(key):
+                continue
+            cursor = self.db.execute(
+                "INSERT INTO papers (key, git_url, title, conceptrecid, concept_doi,"
+                " created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (key, entry.get("git_url"), entry.get("title"),
+                 entry.get("conceptrecid"), entry.get("concept_doi"), now()),
+            )
+            paper_id = cursor.lastrowid
+            for version in entry.get("versions") or []:
+                try:
+                    self.db.execute(
+                        "INSERT INTO versions (paper_id, recid, doi, pdf_sha256,"
+                        " submitted_at) VALUES (?, ?, ?, ?, ?)",
+                        (paper_id, version.get("recid"), version.get("doi"),
+                         "unknown:" + str(version.get("recid")),
+                         version.get("deposited") or now()),
+                    )
+                except sqlite3.IntegrityError:
+                    continue
+            imported += 1
+        if imported:
+            self.db.commit()
+
+    # -- reading -----------------------------------------------------------
+
+    def paper(self, key):
+        row = self.db.execute("SELECT * FROM papers WHERE key = ?", (key,)).fetchone()
+        return dict(row) if row else None
+
+    def version_with_sha(self, paper_id, sha256):
+        row = self.db.execute(
+            "SELECT * FROM versions WHERE paper_id = ? AND pdf_sha256 = ?",
+            (paper_id, sha256),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def versions(self, paper_id):
+        rows = self.db.execute(
+            "SELECT * FROM versions WHERE paper_id = ? ORDER BY id", (paper_id,)
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def latest_version(self, paper_id):
+        row = self.db.execute(
+            "SELECT * FROM versions WHERE paper_id = ? ORDER BY id DESC LIMIT 1",
+            (paper_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def version_count(self, paper_id):
+        row = self.db.execute(
+            "SELECT count(*) AS n FROM versions WHERE paper_id = ?", (paper_id,)
+        ).fetchone()
+        return row["n"]
+
+    # -- writing -----------------------------------------------------------
+
+    def record_paper(self, paper, *, conceptrecid, concept_doi):
+        key = paper_key(paper)
+        self.db.execute(
+            "INSERT INTO papers (key, git_url, title, conceptrecid, concept_doi,"
+            " created_at) VALUES (?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(key) DO UPDATE SET conceptrecid = excluded.conceptrecid,"
+            " concept_doi = excluded.concept_doi, title = excluded.title",
+            (key, paper.header.get("git_url"), paper.title, conceptrecid, concept_doi, now()),
+        )
+        self.db.commit()
+        return self.paper(key)
+
+    def record_version(self, paper_id, *, recid, doi, pdf_sha256, pdf_bytes=None, files=None):
+        """Add a submitted PDF.  Raises sqlite3.IntegrityError if it is a repeat."""
+        self.db.execute(
+            "INSERT INTO versions (paper_id, recid, doi, pdf_sha256, pdf_bytes, files,"
+            " submitted_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (paper_id, recid, doi, pdf_sha256, pdf_bytes,
+             json.dumps(files) if files is not None else None, now()),
+        )
+        self.db.commit()
+        return self.version_with_sha(paper_id, pdf_sha256)

@@ -23,14 +23,15 @@ a command line option.
 import argparse
 import http.client
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from .deposits import DepositIndex
 from .paper import (PaperError, contribution_key, read_paper, source_files,
                     zenodo_metadata)
+from .store import Store, file_sha256, paper_key
 from .zenodo import PRODUCTION, SANDBOX, Zenodo, ZenodoError
 
 
@@ -155,25 +156,27 @@ def cmd_draft(args):
 
 
 def cmd_submit(args):
-    """Create a record, or a version of the one this paper already has.
+    """Deposit this paper: a new record, a new version, or nothing at all.
 
-    This is the command the preview service calls: it prints JSON, decides from
-    the deposit index whether the paper is new, renders the paper with the
-    concept DOI (which is the identifier that survives a version), and
-    publishes.  Nothing here needs a human in the loop, and nothing publishes
-    unless this command is run.
+    This is the command the preview service runs.  The PDF's SHA-256 decides:
+    the store already holds every submitted PDF of a paper, so an unchanged one
+    is answered from the database without a single call to Zenodo.  Otherwise a
+    new record is created, or -- when the paper is known -- a version of the same
+    record, which keeps the concept DOI that is printed on the paper.
     """
     paper = read_paper(args.paper_dir)
     metadata = zenodo_metadata(paper)
-    index = DepositIndex(args.index)
-    known = index.get(paper)
-    action = "version" if known else "create"
+    store = Store(args.store)
+    key = paper_key(paper)
+    known = store.paper(key)
+    concept_doi = known["concept_doi"] if known else None
 
     if args.dry_run:
         json.dump(
             {
-                "action": action,
+                "action": "version" if known else "create",
                 "known": known,
+                "concept_doi": concept_doi,
                 "metadata": metadata,
                 "sources": [str(path) for path in ([] if args.no_source else source_files(paper))],
             },
@@ -184,26 +187,58 @@ def cmd_submit(args):
         return 0
 
     zenodo = _client(args)
+    rendered = None
+
+    def render(doi):
+        nonlocal rendered
+        if args.pdf:
+            return Path(args.pdf)
+        rendered = _render_with_doi(paper, doi, args.gen_pdf or "gen-pdf")
+        return rendered
+
     if known:
-        draft = zenodo.new_version(known["recid"])
-        print(f"opened a version draft of {known['concept_doi']}: {draft['id']}",
-              file=sys.stderr)
+        # The concept DOI is in the database, so an unchanged PDF can be
+        # recognised before anything is created in Zenodo.
+        pdf = render(concept_doi)
+        sha256 = file_sha256(pdf)
+        duplicate = store.version_with_sha(known["id"], sha256)
+        if duplicate:
+            print(f"unchanged: this PDF is already {duplicate['doi']}", file=sys.stderr)
+            json.dump(
+                {
+                    "action": "unchanged",
+                    "record": f"https://zenodo.org/records/{duplicate['recid']}",
+                    "recid": duplicate["recid"],
+                    "doi": duplicate["doi"],
+                    "concept_doi": concept_doi,
+                    "concept_doi_url": f"https://doi.org/{concept_doi}",
+                    "submitted_at": duplicate["submitted_at"],
+                },
+                sys.stdout,
+                indent=2,
+            )
+            sys.stdout.write("\n")
+            return 0
+        latest = store.latest_version(known["id"])
+        if latest is None:
+            raise PaperError(
+                f"{paper.title!r} is in the store but has no deposited version, so "
+                "there is nothing to make a new version of")
+        draft = zenodo.new_version(latest["recid"])
+        print(f"opened a version draft of {concept_doi}: {draft['id']}", file=sys.stderr)
+        action = "version"
     else:
         draft = zenodo.create_deposition(metadata)
         print(f"created draft {draft['id']}", file=sys.stderr)
+        conceptrecid = draft.get("conceptrecid")
+        if not conceptrecid:
+            raise PaperError(f"Zenodo did not say which concept record {draft['id']} belongs to")
+        concept_doi = f"10.5281/zenodo.{conceptrecid}"
+        pdf = render(concept_doi)
+        sha256 = file_sha256(pdf)
+        action = "create"
+
     draft_id = draft["id"]
-    conceptrecid = draft.get("conceptrecid") or (known or {}).get("conceptrecid")
-    if not conceptrecid:
-        raise PaperError(f"Zenodo did not say which concept record {draft_id} belongs to")
-    concept_doi = f"10.5281/zenodo.{conceptrecid}"
-
-    # The DOI printed on the paper is the concept one: it covers every version,
-    # so a re-deposit does not leave PDFs citing a superseded identifier.
-    if args.render:
-        pdf = _render_with_doi(paper, concept_doi, args.gen_pdf or "gen-pdf")
-    else:
-        pdf = _pdf_path(paper, args.pdf)
-
     sources = [] if args.no_source else source_files(paper)
     files = [(pdf, args.name or "paper.pdf")] + [
         (path, contribution_key(paper, path)) for path in sources
@@ -214,26 +249,38 @@ def cmd_submit(args):
     zenodo.upload_files(draft_id, files)
     published = zenodo.publish_deposition(draft_id)
 
-    record_url = f"https://zenodo.org/records/{draft_id}"
     doi = published.get("doi") or f"10.5281/zenodo.{draft_id}"
-    index.record(paper, conceptrecid=conceptrecid, recid=draft_id, doi=doi,
-                 concept_doi=concept_doi)
+    record = store.record_paper(paper, conceptrecid=published.get("conceptrecid")
+                               or int(concept_doi.rsplit(".", 1)[1]),
+                               concept_doi=concept_doi)
+    try:
+        store.record_version(record["id"], recid=draft_id, doi=doi, pdf_sha256=sha256,
+                             pdf_bytes=pdf.stat().st_size, files=[key for _, key in files])
+    except Exception as error:  # IntegrityError: another process recorded this PDF
+        print(f"warning: could not record this version: {error}", file=sys.stderr)
+
+    if rendered is not None:
+        # The rendered PDF lives in a temporary directory and the record has it
+        # now; leaving copies behind is how /tmp fills up.
+        shutil.rmtree(rendered.parent, ignore_errors=True)
+
     result = {
         "action": action,
-        "record": record_url,
+        "record": f"https://zenodo.org/records/{draft_id}",
         "recid": draft_id,
-        "conceptrecid": conceptrecid,
+        "conceptrecid": record["conceptrecid"],
         "concept_doi": concept_doi,
-        "doi": doi,
         "concept_doi_url": f"https://doi.org/{concept_doi}",
+        "doi": doi,
         "doi_url": f"https://doi.org/{doi}",
-        "files": [key for _, key in files],
+        "sha256": sha256,
+        "files": [name for _, name in files],
     }
     if args.json:
         json.dump(result, sys.stdout, indent=2)
         sys.stdout.write("\n")
     else:
-        print(f"{action}ed {record_url}")
+        print(f"{action}d {result['record']}")
         print(f"concept DOI {concept_doi} -> https://doi.org/{concept_doi}")
         print(f"version DOI {doi} -> https://doi.org/{doi}")
     return 0
@@ -321,12 +368,13 @@ def main(argv=None):
         "submit", help="create a record, or a version of the one this paper has")
     submit.add_argument("paper_dir")
     submit.add_argument("--render", action="store_true", default=True,
-                        help="render the paper with its concept DOI (the default)")
+                        help="render the paper with its concept DOI (the default)")  # noqa: E501
     submit.add_argument("--pdf", help="upload this PDF instead of rendering")
     submit.add_argument("--gen-pdf", help="the gen-pdf command (default: gen-pdf from PATH)")
     submit.add_argument("--name", default="paper.pdf", help="file name in the record")
     submit.add_argument("--no-source", action="store_true", help="upload only the PDF")
-    submit.add_argument("--index", help="the deposit index (default: $XDG_STATE_HOME/xiv-publish/deposits.json)")
+    submit.add_argument("--store", help="the submissions database "
+                                        "(default: $XDG_STATE_HOME/xiv-publish/submissions.sqlite)")
     submit.add_argument("--json", action="store_true", help="print the result as JSON")
     submit.add_argument("--dry-run", action="store_true", help="say what would happen")
     submit.set_defaults(func=cmd_submit)

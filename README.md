@@ -152,6 +152,31 @@ Zenodo's `files.default_preview` is the field meant to settle this, but this
 deployment accepts it without validating it (a filename that does not exist is
 taken without complaint) and then ignores it.
 
+`submit` is the verb the preview service calls, and it is where the state lives:
+
+* **One SQLite file** at `$XDG_STATE_HOME/xiv-publish/submissions.sqlite` (never
+  in a repository) with two tables — `papers` (one row per `git_url` + title,
+  carrying the concept record and the concept DOI) and `versions` (one row per
+  submitted PDF: recid, version DOI, SHA-256, when).  Zenodo cannot answer "does
+  this paper have a record", so this is the only thing that knows.
+* **Only a changed PDF is deposited.** `UNIQUE(paper_id, pdf_sha256)` makes that
+  a property of the database rather than a check somebody remembers: an
+  unchanged PDF is answered from the store without a single call to Zenodo, and
+  two processes submitting the same file cannot both win.
+* **No locks.** SQLite serialises its own writers, WAL lets the web application
+  read while a submission is in flight, and the constraints above are what
+  prevents duplicates — an advisory lock around a network call would only make
+  the wait longer.
+
+For that gate to mean anything the PDF has to be reproducible, which it was not:
+pdfTeX stamps `/CreationDate`, `/ModDate` and a trailer `/ID` from the clock and
+records the temporary file name of every included image.  `bhxiv-gen-pdf` now
+sets `SOURCE_DATE_EPOCH` from the paper's own `date:` header, suppresses the
+`/PTEX.*` entries and lets pdfTeX derive the `/ID` from the content, so the same
+paper and DOI give byte-identical PDFs on any day, in any directory — and a
+different paper or DOI gives a different checksum.  A renderer change also
+changes the checksum, so it reads as a new version, which is the honest answer.
+
 Files are declared in one call through the InvenioRDM files API
 (`/api/records/<id>/draft/files`), because the older bucket endpoint cannot take
 a key with a directory in it at all — `PUT <bucket>/contrib/paper.md` answers
