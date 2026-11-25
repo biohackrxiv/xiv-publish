@@ -326,6 +326,11 @@ again.
   the store and for the preview service's staging directories, a queue, and the
   service the open questions below describe.
 
+The design this is converging on — the Zenodo record, the accepted-list
+repository, the index that consumes it, Europe PMC, recovery — is written down in
+[doc/zenodo-git-flow.md](doc/zenodo-git-flow.md), including what exists and what
+does not.
+
 ## Development
 
 The development environment is GNU Guix. The shared profile at
