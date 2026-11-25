@@ -30,6 +30,7 @@ MONTHS = {
 
 PUBLICATION_TYPE = "preprint"  # BioHackrXiv is a preprint service
 PUBLISHER = "BioHackrXiv"
+VENUE_URL = "https://biohackrxiv.org/"
 
 
 @dataclass
@@ -189,13 +190,23 @@ def zenodo_metadata(paper, *, publication_type=PUBLICATION_TYPE, publisher=PUBLI
         "upload_type": "publication",
         "publication_type": publication_type,
         "access_right": access_right,
-        "imprint_publisher": publisher,
+        # `publisher', not `imprint_publisher': the latter is the legacy deposit
+        # field and does not survive into the record -- a published record made
+        # with it has publisher: null, and that is the field Europe PMC builds
+        # its attribution from ("bookOrReportDetails.publisher").
+        "publisher": publisher,
     }
     people = creators(header)
     if people:
         metadata["creators"] = people
-    if paper.tags:
-        metadata["keywords"] = paper.tags
+    keywords = list(paper.tags)
+    # The event code is data, not prose in `notes': it is what the index keys its
+    # per-meeting pages on, and what a harvest needs to place a paper.
+    event = header.get("event")
+    if event and str(event).strip():
+        keywords.append(str(event).strip())
+    if keywords:
+        metadata["keywords"] = keywords
     date = publication_date(header, default=default_date)
     if date:
         metadata["publication_date"] = date
@@ -217,11 +228,18 @@ def zenodo_metadata(paper, *, publication_type=PUBLICATION_TYPE, publisher=PUBLI
     if notes:
         metadata["notes"] = ". ".join(notes)
 
+    identifiers = []
     git_url = header.get("git_url")
     if git_url:
-        metadata["related_identifiers"] = [
+        identifiers.append(
             {"identifier": str(git_url), "relation": "isSupplementedBy", "scheme": "url"}
-        ]
+        )
+    # Which venue the record belongs to, as a machine-readable statement rather
+    # than a sentence: a harvester can select on it and a reader can follow it.
+    identifiers.append(
+        {"identifier": VENUE_URL, "relation": "isPartOf", "scheme": "url"}
+    )
+    metadata["related_identifiers"] = identifiers
     return metadata
 
 
