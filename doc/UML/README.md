@@ -5,7 +5,7 @@ part with real state in it is the review.
 
 | file | what it shows |
 |---|---|
-| `workflow.dot` | the whole path: author's repository → render → preview → deposit → review → ledger → index.  Thick edges are the ordinary path, dashed ones are repairs; green boxes belong to the preview server, blue and pale ones to `xiv-publish`. |
+| `workflow.dot` | the whole path: author's repository → render → preview → deposit → review → ledger → CI → **bhxiv-index** → `/oai` → Europe PMC.  Thick edges are the ordinary path, dashed ones are repairs; green boxes belong to the preview server, blue and pale ones to `xiv-publish`. |
 | `review.dot` | one deposited version's states: pending, accepted, rejected, withdrawn, retired — including the two things that are easy to get wrong, that an acceptance can be *changed* for seven days, and that a decision is about a *version*, never about a paper. |
 
 Regenerate:

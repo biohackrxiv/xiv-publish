@@ -26,7 +26,7 @@ digraph review {
                fillcolor="#fdf2e9"];
     pending   [label="PENDING\nthe board has the link", style="rounded,filled,bold",
                fillcolor="#fff8e1", penwidth=2];
-    accepted  [label="ACCEPTED\nin the ledger, in the index", style="rounded,filled,bold",
+    accepted  [label="ACCEPTED\nledger → index → /oai", style="rounded,filled,bold",
                fillcolor="#dff0d8", penwidth=2];
     rejected  [label="REJECTED\nnot in the ledger", style="rounded,filled,bold",
                fillcolor="#fdecea", penwidth=2];

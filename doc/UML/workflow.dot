@@ -57,7 +57,10 @@ digraph bhxiv {
     board  [label="editorial board\nmailbox", shape=note, fillcolor="#fdf2e9"];
     ledger [label="bhxiv-list-publications\ntruth about the acceptance", shape=cylinder, fillcolor="#fdf2e9"];
     ci     [label="CI: verify every record\nregenerate index.json", fillcolor="#f2f2f2"];
-    index  [label="index.json  →  /oai  →  Europe PMC", shape=note, fillcolor="#f2f2f2"];
+    bhindex[label="bhxiv-index\nthe catalogue: papers, meetings,\nauthors  (index.biohackrxiv.org)",
+            shape=cylinder, fillcolor="#fdf2e9"];
+    oai    [label="/oai  (OAI-PMH)\nharvested by Europe PMC", shape=note, fillcolor="#f2f2f2"];
+    epmc   [label="Europe PMC", shape=note, fillcolor="#f2f2f2"];
 
     /* ------------------------------------------------------- the ordinary path */
     author  -> render  [penwidth=2];
@@ -79,7 +82,9 @@ digraph bhxiv {
     decide  -> record  [penwidth=2, label="  accept"];
     record  -> ledger  [penwidth=2];
     ledger  -> ci      [penwidth=2];
-    ci      -> index   [penwidth=2];
+    ci      -> bhindex [penwidth=2, label="  index.json"];
+    bhindex -> oai     [penwidth=2];
+    oai     -> epmc    [penwidth=2];
 
     /* --------------------------------------------------------------- the repairs */
     reconcile -> zenodo [style=dashed, dir=back, label="  HTTP 410?"];

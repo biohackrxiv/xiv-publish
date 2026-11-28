@@ -200,15 +200,20 @@ Europe PMC preprint source (`SRC:PPR AND DOI:10.5281*` matches 8 records in the
 whole database, none of ours), so that feed stops when deposits move to Zenodo.
 
 What replaces it: **BioHackrXiv applies to become a preprint source**, offering an
-OAI-PMH endpoint rendered from the ledger repository —
+OAI-PMH endpoint served by `bhxiv-index` — which is the catalogue, built from a git
+checkout of the ledger — and **not** by the ledger repository directly: the ledger is
+the source of truth for the acceptance, the catalogue is the public face of it, and
+Europe PMC should harvest the face.  The order is *ledger → index → /oai → Europe
+PMC*, and each step adds only what the one before it cannot say —
 
 ```
 GET /oai?verb=Identify|ListMetadataFormats|ListIdentifiers|ListRecords|GetRecord
     &metadataPrefix=oai_dc   &from=…&until=…   &resumptionToken=…
 ```
 
-- it reads a **git checkout of the ledger** (pulled on a timer), so the endpoint
-  renders public data and is not a second source of truth — and it can be moved to
+- it renders from the catalogue the index already builds (a **git checkout of the
+  ledger**, pulled on a timer plus the enrichment the index owns), so the endpoint
+  serves public data and is not a second source of truth — and it can be moved to
   another host in an hour, which is the persistence answer an application has to
   give;
 - `oai_dc` mapping: `title`, `creator` (with ORCID), `date`, **`publisher` =
