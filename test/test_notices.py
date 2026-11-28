@@ -1,0 +1,134 @@
+"""What the two notices say.
+
+Run with the tool's own interpreter:
+
+    . ~/.local/share/preview/profile/etc/profile
+    python3 -m unittest discover -s test -v
+"""
+import unittest
+
+from xiv_publish import notices
+
+
+def review(**overrides):
+    base = {
+        "token": "abc123",
+        "doi": "10.5281/zenodo.2",
+        "concept_doi": "10.5281/zenodo.1",
+        "title": "A paper",
+        "authors": ["Author One", "Author Two", "Author Three",
+                    "Author Four", "Author Five", "Author Six"],
+        "repository": "https://github.com/example/paper",
+        "submitted_url": "https://github.com/example/paper",
+        "git_url": "https://github.com/example/paper",
+        "record": "https://zenodo.org/records/2",
+        "pdf_sha256": "deadbeef",
+        "submitted_at": "2026-11-24T10:00:00+00:00",
+        "version_number": 1,
+        "version_count": 1,
+        "first_submitted_at": "2026-11-24T10:00:00+00:00",
+        "previous_doi": None,
+        "abstract": "The first line of the abstract.\nThe second line.",
+        "abstract_lines": 12,
+        "abstract_truncated": True,
+        "deposit_action": "create",
+        "status": "pending",
+    }
+    base.update(overrides)
+    return base
+
+
+class AuthorsTest(unittest.TestCase):
+    def test_first_three_and_last_two(self):
+        self.assertEqual(
+            "Author One, Author Two, Author Three, … , Author Five, Author Six",
+            notices.authors_line(review()["authors"]),
+        )
+
+    def test_five_or_fewer_are_listed_in_full(self):
+        # An ellipsis here would invent an omission that is not there.
+        self.assertEqual("A, B, C, D, E", notices.authors_line(list("ABCDE")))
+
+    def test_no_authors_is_not_a_dangling_label(self):
+        self.assertEqual("", notices.authors_line([]))
+
+
+class SubmissionStatusTest(unittest.TestCase):
+    def test_first_submission_is_not_a_resubmission(self):
+        resubmission, line = notices.subtitle(review())
+        self.assertFalse(resubmission)
+        self.assertIsNone(line)
+
+    def test_a_second_version_is_a_resubmission_with_its_number(self):
+        resubmission, line = notices.subtitle(
+            review(version_number=4, version_count=4, previous_doi="10.5281/zenodo.9")
+        )
+        self.assertTrue(resubmission)
+        self.assertIn("version 4", line)
+        self.assertIn("previous version 10.5281/zenodo.9", line)
+
+    def test_an_unchanged_pdf_is_still_a_resubmission(self):
+        resubmission, line = notices.subtitle(
+            review(version_number=2, deposit_action="unchanged")
+        )
+        self.assertTrue(resubmission)
+        self.assertIn("unchanged PDF", line)
+        self.assertIn("already deposited as version 2", line)
+
+
+class ReviewRequestTest(unittest.TestCase):
+    def test_subject_says_resubmission_when_the_store_knows_the_paper(self):
+        subject, _, _ = notices.review_request(review(version_number=2, version_count=2),
+                                               "http://bosa:9292")
+        self.assertIn("Resubmission for review", subject)
+
+        subject, _, _ = notices.review_request(review(), "http://bosa:9292")
+        self.assertIn("Review requested", subject)
+
+    def test_the_editor_link_is_built_from_the_token_and_the_doi(self):
+        _, body, url = notices.review_request(review(), "http://bosa:9292")
+        self.assertEqual("http://bosa:9292/editor/abc123/10.5281/zenodo.2", url)
+        self.assertIn(url, body, "the link the board is to use must be in the message")
+
+    def test_a_trailing_slash_on_the_base_url_does_not_double(self):
+        _, _, url = notices.review_request(review(), "http://bosa:9292/")
+        self.assertEqual("http://bosa:9292/editor/abc123/10.5281/zenodo.2", url)
+
+    def test_the_abstract_closes_the_message(self):
+        _, body, _ = notices.review_request(review(), "http://bosa:9292")
+        tail = body.rstrip()
+        self.assertTrue(tail.endswith("BioHackrXiv preview service"), tail[-80:])
+        self.assertIn("Abstract (opening of the paper)", body)
+        self.assertIn("[excerpt ends here; the abstract is 12 lines", body)
+        # The abstract must be the last block of content, after the link.
+        self.assertLess(body.index("The editorial board decides here"),
+                        body.index("Abstract (opening of the paper)"))
+
+
+class DecisionTest(unittest.TestCase):
+    def test_subject_names_the_verdict_and_the_doi(self):
+        subject, _ = notices.decision(review(status="accepted"), comment="fine",
+                                      base_url="http://bosa:9292")
+        self.assertTrue(subject.startswith("[BioHackrXiv] ACCEPTED: A paper"))
+        self.assertIn("10.5281/zenodo.2", subject)
+
+        subject, _ = notices.decision(review(status="rejected"), comment="no",
+                                      base_url="http://bosa:9292")
+        self.assertIn("REJECTED", subject)
+
+    def test_comment_is_verbatim_including_its_lines(self):
+        _, body = notices.decision(
+            review(status="accepted"),
+            comment="First line.\n\nSecond paragraph.",
+            base_url="http://bosa:9292",
+        )
+        self.assertIn("First line.", body)
+        self.assertIn("Second paragraph.", body)
+
+    def test_no_comment_is_said_rather_than_left_blank(self):
+        _, body = notices.decision(review(status="rejected"), comment=None, base_url="")
+        self.assertIn("(none)", body)
+
+
+if __name__ == "__main__":
+    unittest.main()

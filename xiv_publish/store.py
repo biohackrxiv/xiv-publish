@@ -51,6 +51,14 @@ CREATE TABLE IF NOT EXISTS versions (
     pdf_bytes     INTEGER,
     files         TEXT,
     submitted_from TEXT,
+    -- What the paper said at this version.  The editorial board's mail names the
+    -- authors and quotes the abstract, and a mail has to be composable later --
+    -- when a link is re-sent, or when the deposit's staging directory is long
+    -- gone -- so these live with the version rather than in a form.
+    authors       TEXT,
+    abstract      TEXT,
+    abstract_lines INTEGER,
+    abstract_truncated INTEGER,
     submitted_at  TEXT    NOT NULL,
     UNIQUE (paper_id, pdf_sha256)
 );
@@ -149,6 +157,10 @@ class Store:
         for table, column, kind in (
             ("papers", "submitted_url", "TEXT"),
             ("versions", "submitted_from", "TEXT"),
+            ("versions", "authors", "TEXT"),
+            ("versions", "abstract", "TEXT"),
+            ("versions", "abstract_lines", "INTEGER"),
+            ("versions", "abstract_truncated", "INTEGER"),
         ):
             present = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
             if column not in present:
@@ -336,13 +348,41 @@ class Store:
         out["record_pdf"] = f"https://zenodo.org/records/{review['recid']}/files/paper.pdf"
         out["doi_url"] = f"https://doi.org/{review['doi']}"
         version = self.db.execute(
-            "SELECT submitted_at, pdf_sha256 FROM versions WHERE id = ?",
-            (review["version_id"],),
+            "SELECT * FROM versions WHERE id = ?", (review["version_id"],)
         ).fetchone()
         if version:
             out["submitted_at"] = version["submitted_at"]
             out["pdf_sha256"] = version["pdf_sha256"]
+            out["authors"] = json.loads(version["authors"]) if version["authors"] else []
+            out["abstract"] = version["abstract"]
+            out["abstract_lines"] = version["abstract_lines"]
+            out["abstract_truncated"] = bool(version["abstract_truncated"])
+            history = self.history(review["paper_id"])
+            # Which version this is, counted from one, and what came before: the
+            # wording "resubmission, version 4" is arithmetic on the store, not a
+            # claim from whoever submitted.
+            out["version_number"] = self.version_number(review["version_id"])
+            out["version_count"] = history["version_count"]
+            out["first_submitted_at"] = history["first_submitted_at"]
+            previous = [
+                row for row in self.versions(review["paper_id"])
+                if row["id"] < review["version_id"]
+            ]
+            out["previous_doi"] = previous[-1]["doi"] if previous else None
         return out
+
+    def version_number(self, version_id):
+        """This version's position among the paper's versions, counting from one."""
+        row = self.db.execute(
+            "SELECT paper_id FROM versions WHERE id = ?", (version_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        ids = [v["id"] for v in self.versions(row["paper_id"])]
+        try:
+            return ids.index(version_id) + 1
+        except ValueError:
+            return None
 
     # -- writing -----------------------------------------------------------
 
@@ -361,11 +401,13 @@ class Store:
         return self.paper(key)
 
     def record_version(self, paper_id, *, recid, doi, pdf_sha256, pdf_bytes=None,
-                       files=None, submitted_from=None):
+                       files=None, submitted_from=None, authors=None, abstract=None,
+                       abstract_lines=None, abstract_truncated=None):
         """Add a submitted PDF.  Raises sqlite3.IntegrityError if it is a repeat."""
         self.db.execute(
             "INSERT INTO versions (paper_id, recid, doi, pdf_sha256, pdf_bytes, files,"
-            " submitted_from, submitted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " submitted_from, authors, abstract, abstract_lines, abstract_truncated,"
+            " submitted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (paper_id, recid, doi, pdf_sha256, pdf_bytes,
              json.dumps(files) if files is not None else None, submitted_from, now()),
         )

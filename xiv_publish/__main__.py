@@ -23,6 +23,7 @@ a command line option.
 import argparse
 import http.client
 import json
+import os
 import secrets
 import shutil
 import subprocess
@@ -33,6 +34,8 @@ from pathlib import Path
 from .paper import (PaperError, abstract_excerpt, contribution_key, read_paper, source_files,
                     zenodo_metadata)
 from .store import Store, candidate_keys, file_sha256, paper_key
+from . import mail as mail_transport
+from . import notices
 from .zenodo import PRODUCTION, SANDBOX, Zenodo, ZenodoError
 
 
@@ -374,8 +377,85 @@ def cmd_review_show(args):
     return 0
 
 
+# -- the two notices the review workflow sends ------------------------------
+
+def _recipients(explicit):
+    """Who hears about what: the board asks, the board and the submitter decide.
+
+    The submitter has no address of their own yet -- the deposit does not collect
+    one -- so SUBMITTER_EMAIL is where that placeholder lives, and every command
+    takes --mail-to so the caller can be explicit instead.
+    """
+    if explicit:
+        return list(dict.fromkeys(explicit))
+    board = os.environ.get("EDITOR_EMAIL", "pat@thebird.nl")
+    submitter = os.environ.get("SUBMITTER_EMAIL", board)
+    # Today the submitter is a placeholder and is the same mailbox as the board; a
+    # decision must not be announced twice to one address.
+    return list(dict.fromkeys([board, submitter]))
+
+
+def _send(subject, body, recipients, dry_run=False):
+    if dry_run:
+        return {"skipped": "dry run"}
+    try:
+        return mail_transport.send(subject, body, to=recipients)
+    except mail_transport.MailError as error:
+        return {"error": str(error)}
+
+
+def cmd_mail(args):
+    """The transport on its own: compose nothing, send what you are given."""
+    body = sys.stdin.read() if args.body_file == "-" else Path(args.body_file).read_text()
+    result = _send(args.subject, body, _recipients(args.mail_to), dry_run=args.dry_run)
+    json.dump(result, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 1 if "error" in result else 0
+
+
+def cmd_review_request(args):
+    """Mint the editor's link and ask the board to review this deposited version."""
+    store = Store(args.store, sandbox=args.sandbox)
+    token = args.token or secrets.token_urlsafe(24)
+    try:
+        review = store.review_token(args.recid, token)
+    except KeyError as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    data = store.to_json(review)
+    data["deposit_action"] = args.deposit_action
+    url_path = f"/editor/{data['token']}/{data['doi']}"
+    subject, body, editor_url = notices.review_request(data, args.base_url)
+    # The board is asked; the submitter is not, until there is a decision.
+    recipients = list(args.mail_to) if args.mail_to else [
+        os.environ.get("EDITOR_EMAIL", "pat@thebird.nl")
+    ]
+    result = _send(subject, body, recipients, dry_run=args.dry_run)
+    json.dump(
+        {
+            "token": data["token"],
+            "doi": data["doi"],
+            "url_path": url_path,
+            "editor_url": editor_url,
+            "status": data["status"],
+            "subject": subject,
+            "body": body if args.show_body else None,
+            "mail": result,
+        },
+        sys.stdout,
+        indent=2,
+    )
+    sys.stdout.write("\n")
+    return 0
+
+
 def cmd_review_decide(args):
-    """Record accept or reject, once, and say what the decision was."""
+    """Record the decision, then say it -- to the board and to the submitter.
+
+    The record is written first: a mail that says a paper was accepted must never
+    arrive for a decision the database does not have.  A failed send is reported
+    rather than raised, because the decision itself did happen.
+    """
     store = Store(args.store, sandbox=args.sandbox)
     try:
         review = store.decide_review(args.token, args.decision, args.comment)
@@ -385,7 +465,22 @@ def cmd_review_decide(args):
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 3
-    json.dump(store.to_json(review), sys.stdout, indent=2)
+    data = store.to_json(review)
+    subject, body = notices.decision(data, comment=args.comment, base_url=args.base_url)
+    result = _send(subject, body, _recipients(args.mail_to), dry_run=args.dry_run)
+    json.dump(
+        {
+            "status": data["status"],
+            "decision": data["decision"],
+            "decided_at": data["decided_at"],
+            "comment": data["comment"],
+            "subject": subject,
+            "body": body if args.show_body else None,
+            "mail": result,
+        },
+        sys.stdout,
+        indent=2,
+    )
     sys.stdout.write("\n")
     return 0
 
@@ -468,13 +563,40 @@ def main(argv=None):
     review_show_cmd.add_argument("--store", help="the submissions database")
     review_show_cmd.set_defaults(func=cmd_review_show)
 
-    review_decide_cmd = commands.add_parser(
-        "review-decide", help="accept or reject a paper (a decision is taken once)")
-    review_decide_cmd.add_argument("token")
-    review_decide_cmd.add_argument("decision", choices=("accept", "reject"))
-    review_decide_cmd.add_argument("--comment", help="the editor's comment")
-    review_decide_cmd.add_argument("--store", help="the submissions database")
-    review_decide_cmd.set_defaults(func=cmd_review_decide)
+    mail_cmd = commands.add_parser("mail", help="send one message: the transport on its own")
+    mail_cmd.add_argument("--to", dest="mail_to", action="append", metavar="ADDR")
+    mail_cmd.add_argument("--subject", required=True)
+    mail_cmd.add_argument("--body-file", required=True, help="a file, or - for stdin")
+    mail_cmd.add_argument("--dry-run", action="store_true", help="say what would be sent")
+    mail_cmd.set_defaults(func=cmd_mail)
+
+    request_cmd = commands.add_parser(
+        "review-request", help="mint the editor's link and mail the review request")
+    request_cmd.add_argument("recid", type=int)
+    request_cmd.add_argument("--base-url", required=True,
+                             help="the address the editor's link should point at "
+                                  "(e.g. http://bosa:9292)")
+    request_cmd.add_argument("--token", help="use this token instead of a random one")
+    request_cmd.add_argument("--deposit-action", choices=("create", "version", "unchanged"),
+                             help="what the submission did; 'unchanged' says the PDF was "
+                                  "already deposited, which changes the wording")
+    request_cmd.add_argument("--to", dest="mail_to", action="append", metavar="ADDR")
+    request_cmd.add_argument("--show-body", action="store_true", help="include the message text")
+    request_cmd.add_argument("--dry-run", action="store_true", help="do not send")
+    request_cmd.add_argument("--store")
+    request_cmd.set_defaults(func=cmd_review_request)
+
+    decide_cmd = commands.add_parser(
+        "review-decide", help="accept or reject a paper and mail the decision")
+    decide_cmd.add_argument("token")
+    decide_cmd.add_argument("decision", choices=("accept", "reject"))
+    decide_cmd.add_argument("--comment")
+    decide_cmd.add_argument("--base-url", default="")
+    decide_cmd.add_argument("--to", dest="mail_to", action="append", metavar="ADDR")
+    decide_cmd.add_argument("--show-body", action="store_true")
+    decide_cmd.add_argument("--dry-run", action="store_true", help="do not send")
+    decide_cmd.add_argument("--store")
+    decide_cmd.set_defaults(func=cmd_review_decide)
 
     publish = commands.add_parser("publish", help="publish a draft (registers the DOI)")
     publish.add_argument("deposition_id", type=int)
