@@ -58,7 +58,8 @@ class RecordTest(unittest.TestCase):
 class PathTest(unittest.TestCase):
     def test_one_file_per_version_with_the_slash_flattened(self):
         path = ledger.path_for("10.5281/zenodo.24497647", "/ledger")
-        self.assertEqual(path, Path("/ledger/papers/10.5281_zenodo.24497647.json"))
+        self.assertEqual(path, Path("/ledger/papers/10.5281_zenodo.24497647.jsonld"),
+                         "the extension should say JSON-LD, not JSON")
 
     def test_two_versions_of_one_paper_are_two_files(self):
         first = ledger.path_for("10.5281/zenodo.1", "/ledger")
@@ -136,7 +137,7 @@ class WriteAndVerifyTest(unittest.TestCase):
 
             # A file whose name and identifier disagree is what a hand-edited ledger
             # looks like.
-            bad = Path(root) / "papers" / "10.5281_zenodo.111.json"
+            bad = Path(root) / "papers" / "10.5281_zenodo.111.jsonld"
             bad.write_text(json.dumps(ledger.record_for(review())))
             failures = ledger.verify(root)
             self.assertEqual(len(failures), 1)
@@ -146,7 +147,7 @@ class WriteAndVerifyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             ledger.write(root, ledger.record_for(review()))
             result = ledger.write(root, ledger.record_for(review(), event="withdrawn", note="mistake"))
-            files = list((Path(root) / "papers").glob("*.json"))
+            files = list((Path(root) / "papers").glob("*.jsonld"))
             self.assertEqual(len(files), 1, "a withdrawal is a new state, not a second file")
             record = json.loads(Path(result["path"]).read_text())
             self.assertEqual(record["event"], "withdrawn")
@@ -205,6 +206,26 @@ class IndexLintTest(unittest.TestCase):
             failures = ledger.verify(root)
             self.assertEqual(len(failures), 1)
             self.assertTrue(failures[0][0].endswith("index.json"))
+
+
+class ExtensionTest(unittest.TestCase):
+    def test_a_record_with_the_wrong_extension_is_reported_not_skipped(self):
+        # A silently ignored file is how a renamed extension becomes an empty index.
+        with tempfile.TemporaryDirectory() as root:
+            ledger.write(root, ledger.record_for(review()))
+            stray = Path(root) / "papers" / "10.5281_zenodo.2.yml"
+            stray.write_text("nonsense: true\n")
+            failures = ledger.verify(root)
+            self.assertEqual(len(failures), 1)
+            self.assertIn("not a record file", " ".join(failures[0][1]))
+
+    def test_records_written_with_the_old_extension_still_verify(self):
+        with tempfile.TemporaryDirectory() as root:
+            ledger.write(root, ledger.record_for(review()))
+            old = Path(root) / "papers" / "10.5281_zenodo.24497647.json"
+            new = Path(root) / "papers" / "10.5281_zenodo.24497647.jsonld"
+            new.rename(old)
+            self.assertEqual(ledger.verify(root), [])
 
 
 class IndexTest(unittest.TestCase):

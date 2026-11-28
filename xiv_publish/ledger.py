@@ -108,13 +108,17 @@ def context_document():
 def path_for(doi, root):
     """Where a DOI's record lives: the slash flattened, one file per version.
 
-    One file per DOI and not one append-only list, because two acceptances landing
-    at the same time must not conflict, and because a withdrawal then shows up as a
-    diff to the one file that describes that paper.
+    One file per DOI and not one append-only list, because two acceptances landing at
+    the same time must not conflict, and because a withdrawal then shows up as a diff
+    to the one file that describes that paper.
+
+    The extension is `.jsonld`, not `.json`: the contents are JSON-LD, and a reader
+    who opens the directory should be told that rather than left to infer it from an
+    `@context` they may not scroll to.
     """
     if not DOI_RE.match(doi or ""):
         raise LedgerError(f"not a DOI: {doi!r}")
-    return Path(root) / "papers" / (doi.replace("/", "_") + ".json")
+    return Path(root) / "papers" / (doi.replace("/", "_") + ".jsonld")
 
 
 def record_for(review, *, event="accepted", note=None, accepted_at=None,
@@ -361,6 +365,30 @@ def _pull_arguments():
         ["pull", "--rebase", "--quiet"]
 
 
+RECORD_SUFFIXES = (".jsonld", ".json")
+
+
+def record_files(root):
+    """Every record in papers/, whatever extension it was written with.
+
+    `.json` is still read so that a repository written by an older version verifies;
+    anything else in there is reported rather than skipped, because a silently ignored
+    file is how a renamed extension turns into an empty index.
+    """
+    papers = Path(root) / "papers"
+    found, strangers = [], []
+    if not papers.is_dir():
+        return found, strangers
+    for path in sorted(papers.iterdir()):
+        if path.is_dir():
+            continue
+        if path.suffix in RECORD_SUFFIXES:
+            found.append(path)
+        else:
+            strangers.append(path)
+    return found, strangers
+
+
 def verify(root):
     """Read every record back: the checks a CI job would run.
 
@@ -376,7 +404,12 @@ def verify(root):
             return [(str(context_file), [f"the context is not valid JSON: {error}"])]
 
     failures = []
-    for path in sorted((root / "papers").glob("*.json")):
+    files, strangers = record_files(root)
+    for path in strangers:
+        failures.append((str(path), [
+            f"not a record file: a record is {', '.join(RECORD_SUFFIXES)} "
+            "and this is neither, so it would be invisible to a reader"]))
+    for path in files:
         try:
             record = json.loads(path.read_text())
         except json.JSONDecodeError as error:
@@ -405,7 +438,8 @@ def index_document(root, *, context_url=None):
     """The generated aggregate: what a harvester reads instead of walking the files."""
     root = Path(root)
     entries = []
-    for path in sorted((root / "papers").glob("*.json")):
+    files, _ = record_files(root)
+    for path in files:
         try:
             record = json.loads(path.read_text())
         except json.JSONDecodeError:

@@ -784,7 +784,8 @@ def cmd_ledger_append(args):
 
 def cmd_ledger_verify(args):
     failures = ledger.verify(args.ledger)
-    json.dump({"ledger": args.ledger, "records": len(list((Path(args.ledger) / "papers").glob("*.json"))),
+    files, strangers = ledger.record_files(args.ledger)
+    json.dump({"ledger": args.ledger, "records": len(files), "strangers": len(strangers),
                "failures": [{"path": path, "problems": problems} for path, problems in failures]},
               sys.stdout, indent=2)
     sys.stdout.write("\n")
