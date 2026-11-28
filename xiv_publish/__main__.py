@@ -37,7 +37,7 @@ from .paper import (PaperError, abstract_excerpt, contribution_key, read_paper, 
 from .store import Store, candidate_keys, file_sha256, paper_key
 from . import mail as mail_transport
 from . import ledger, notices
-from .zenodo import PRODUCTION, SANDBOX, Zenodo, ZenodoError
+from .zenodo import PRODUCTION, SANDBOX, Zenodo, ZenodoError, record_status
 
 
 def _client(args):
@@ -174,6 +174,13 @@ def cmd_submit(args):
     store = Store(args.store, sandbox=args.sandbox)
     keys = candidate_keys(paper, args.repo_url)
     known = store.find(keys)
+    if known and store.latest_version(known["id"]) is None:
+        # Every version of this paper has been retired: the record a new version
+        # would be built on does not exist, so this is a fresh deposit.  The paper
+        # row is kept -- it is how we recognise the paper next time.
+        print(f"every version of {paper.title!r} is gone on Zenodo; "
+              "depositing as a new record", file=sys.stderr)
+        known = None
     concept_doi = known["concept_doi"] if known else None
     # What this submission came from, recorded with the version: the URL the
     # submitter handed over, or a label saying it arrived some other way.
@@ -283,10 +290,18 @@ def cmd_submit(args):
         key=known["key"] if known else None,
     )
     try:
+        # What the paper said at this version is recorded with it: the review mail
+        # names the authors and quotes the abstract, and it has to be composable
+        # later, when the directory this was parsed from is long gone.
+        excerpt = abstract_excerpt(paper.body)
         store.record_version(record["id"], recid=draft_id, doi=doi, pdf_sha256=sha256,
                              pdf_bytes=pdf.stat().st_size,
                              files=[key for _, key in files],
-                             submitted_from=submitted_from)
+                             submitted_from=submitted_from,
+                             authors=[creator["name"] for creator in metadata["creators"]],
+                             abstract=excerpt["excerpt"],
+                             abstract_lines=excerpt["lines"],
+                             abstract_truncated=excerpt["truncated"])
     except Exception as error:  # IntegrityError: another process recorded this PDF
         print(f"warning: could not record this version: {error}", file=sys.stderr)
 
@@ -531,6 +546,92 @@ def cmd_review_decide(args):
     return 0
 
 
+# -- records that stop existing --------------------------------------------
+
+def _withdraw_from_ledger(store, data, ledger_path, reason, push=False):
+    """A version whose record is gone cannot stay in the ledger as accepted.
+
+    The acceptance did happen, so the record is not deleted: it is rewritten as a
+    withdrawal that keeps dateAccepted and says why.  Anything else would leave a
+    public claim about a DOI that answers 410.
+    """
+    try:
+        record = ledger.record_for(data, event="withdrawn", note=reason)
+        result = ledger.write(ledger_path, record,
+                              commit_message=f"Withdrew {data['doi']}: {reason}",
+                              push=push)
+        return result
+    except (ledger.LedgerError, OSError) as error:
+        return {"error": str(error)}
+
+
+def cmd_retire(args):
+    """Mark a version as no longer existing, and withdraw it from the ledger."""
+    store = Store(args.store, sandbox=args.sandbox)
+    try:
+        version = store.retire_version(args.recid, args.reason)
+    except KeyError as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    review = store.db.execute(
+        "SELECT token FROM reviews WHERE version_id = ?", (version["id"],)).fetchone()
+    data = store.to_json(store.review(review["token"])) if review else None
+    result = {"recid": args.recid, "retired_at": version["retired_at"],
+              "reason": version["retired_reason"], "review": None, "ledger": None}
+    if data:
+        result["review"] = {"status": data["status"], "doi": data["doi"]}
+        if getattr(args, "ledger", None) and data.get("status") == "accepted":
+            result["ledger"] = _withdraw_from_ledger(
+                store, data, args.ledger, args.reason or "record deleted on Zenodo",
+                push=getattr(args, "push", False))
+    json.dump(result, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
+def cmd_reconcile(args):
+    """Compare what the store believes with what Zenodo has, and retire the ghosts.
+
+    The database and Zenodo are two facts and they must not be collapsed: a record
+    deleted on the website leaves the store believing in a version that can neither
+    be duplicated against, built on, nor reviewed.
+    """
+    store = Store(args.store, sandbox=args.sandbox)
+    report = {"checked": 0, "alive": [], "gone": [], "unknown": [], "retired": []}
+    for version in store.all_versions():
+        recid = version["recid"]
+        report["checked"] += 1
+        if version["retired_at"]:
+            report["retired"].append({"recid": recid, "at": version["retired_at"],
+                                      "reason": version["retired_reason"]})
+            continue
+        status = record_status(recid, base_url=SANDBOX if args.sandbox else PRODUCTION)
+        if status == 200:
+            report["alive"].append({"recid": recid, "doi": version["doi"]})
+            continue
+        if status in (404, 410):
+            reason = f"Zenodo answers HTTP {status} for record {recid}"
+            retired = store.retire_version(recid, reason)
+            entry = {"recid": recid, "doi": version["doi"], "status": status,
+                     "reason": reason}
+            if args.ledger:
+                review_row = store.db.execute(
+                    "SELECT token FROM reviews WHERE version_id = ?",
+                    (version["id"],)).fetchone()
+                data = store.to_json(store.review(review_row["token"])) if review_row else None
+                if data and data.get("status") == "accepted":
+                    entry["ledger"] = _withdraw_from_ledger(
+                        store, data, args.ledger, reason, push=args.push)
+                else:
+                    entry["ledger"] = None
+            report["gone"].append(entry)
+            continue
+        report["unknown"].append({"recid": recid, "status": status})
+    json.dump(report, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
 # -- the ledger of accepted papers -----------------------------------------
 
 def cmd_ledger_append(args):
@@ -722,6 +823,22 @@ def main(argv=None):
     index_cmd.add_argument("ledger")
     index_cmd.add_argument("--context-url")
     index_cmd.set_defaults(func=cmd_ledger_index)
+
+    retire_cmd = commands.add_parser(
+        "retire", help="mark a version as gone on Zenodo, and withdraw it from the ledger")
+    retire_cmd.add_argument("recid", type=int)
+    retire_cmd.add_argument("--reason", help="why (recorded in the store and in the ledger)")
+    retire_cmd.add_argument("--ledger", help="withdraw the ledger entry too")
+    retire_cmd.add_argument("--push", action="store_true")
+    retire_cmd.add_argument("--store")
+    retire_cmd.set_defaults(func=cmd_retire)
+
+    reconcile_cmd = commands.add_parser(
+        "reconcile", help="retire versions whose Zenodo records no longer exist")
+    reconcile_cmd.add_argument("--ledger", help="withdraw accepted ones from the ledger")
+    reconcile_cmd.add_argument("--push", action="store_true")
+    reconcile_cmd.add_argument("--store")
+    reconcile_cmd.set_defaults(func=cmd_reconcile)
 
     publish = commands.add_parser("publish", help="publish a draft (registers the DOI)")
     publish.add_argument("deposition_id", type=int)

@@ -277,7 +277,16 @@ def _git(root, record, message, *, push=False):
             pushed = run(*_push_arguments())
             out["pushed"] = pushed.returncode == 0
             if not out["pushed"]:
-                out["git_output"] += " | push failed: " + (pushed.stderr or "").strip()
+                # CI regenerates index.json and commits it, so the branch moves under
+                # us.  Rebase and try once more; anything else stays on disk for a
+                # human, which is where it was already.
+                rebased = run(*_pull_arguments())
+                out["rebase"] = rebased.returncode == 0
+                if out["rebase"]:
+                    pushed = run(*_push_arguments())
+                    out["pushed"] = pushed.returncode == 0
+                if not out["pushed"]:
+                    out["git_output"] += " | push failed: " + (pushed.stderr or "").strip()
         return out
     except (OSError, subprocess.SubprocessError) as error:
         return {"committed": False, "git_output": f"{type(error).__name__}: {error}"}
@@ -343,6 +352,13 @@ def lint_index(document):
         except ValueError:
             problems.append(f"index dateModified is not a date: {modified!r}")
     return problems
+
+
+def _pull_arguments():
+    """`git pull --rebase` with the same credentials as the push."""
+    return _push_arguments()[:1] + ["-c", "pull.rebase=true", "pull", "--quiet"] \
+        if os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") else \
+        ["pull", "--rebase", "--quiet"]
 
 
 def verify(root):

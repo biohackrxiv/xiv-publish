@@ -39,12 +39,37 @@ USER_AGENT = "xiv-publish/0.0.1 (+https://biohackrxiv.org/)"
 
 
 class ZenodoError(RuntimeError):
-    """An API call failed.  Carries the status and the body Zenodo sent back."""
+    """An API call failed.  Carries the status and the body Zenodo sent back.
+
+    404 and 410 mean "this record is gone" while 500 means "try again later", so the
+    status is kept: a caller has to be able to tell those apart before it decides to
+    retire a version.
+    """
 
     def __init__(self, message, status=None, body=None):
         super().__init__(message)
         self.status = status
         self.body = body
+
+
+def record_status(recid, base_url=PRODUCTION, timeout=45):
+    """Ask Zenodo whether a record still exists, without a token.
+
+    Returns the HTTP status: 200 for a record, 404 or 410 for one that is gone --
+    410 is what a deleted record answers, which is worth telling apart from "the
+    network is down" (None), because only the former is evidence that a version
+    should be retired.
+    """
+    url = f"{base_url.rstrip('/')}/records/{recid}"
+    request = urllib.request.Request(
+        url, headers={"Accept": "application/json", "User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
 
 
 class Zenodo:

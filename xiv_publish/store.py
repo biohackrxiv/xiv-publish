@@ -59,6 +59,12 @@ CREATE TABLE IF NOT EXISTS versions (
     abstract      TEXT,
     abstract_lines INTEGER,
     abstract_truncated INTEGER,
+    -- A record can be deleted on Zenodo (30 days), and then everything we believe
+    -- about that version is a claim about something that no longer exists: it must
+    -- not answer a duplicate check, must not be the base of a new version, and must
+    -- not be reviewable.
+    retired_at    TEXT,
+    retired_reason TEXT,
     submitted_at  TEXT    NOT NULL,
     UNIQUE (paper_id, pdf_sha256)
 );
@@ -161,6 +167,8 @@ class Store:
             ("versions", "abstract", "TEXT"),
             ("versions", "abstract_lines", "INTEGER"),
             ("versions", "abstract_truncated", "INTEGER"),
+            ("versions", "retired_at", "TEXT"),
+            ("versions", "retired_reason", "TEXT"),
         ):
             present = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
             if column not in present:
@@ -219,8 +227,14 @@ class Store:
         return None
 
     def version_with_sha(self, paper_id, sha256):
+        """The deposited PDF with this hash, if its record still exists.
+
+        A retired version must not answer this: the file may be identical, but the
+        record that held it is gone, so "nothing to deposit" would be a lie.
+        """
         row = self.db.execute(
-            "SELECT * FROM versions WHERE paper_id = ? AND pdf_sha256 = ?",
+            "SELECT * FROM versions WHERE paper_id = ? AND pdf_sha256 = ?"
+            " AND retired_at IS NULL",
             (paper_id, sha256),
         ).fetchone()
         return dict(row) if row else None
@@ -231,11 +245,12 @@ class Store:
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def latest_version(self, paper_id):
-        row = self.db.execute(
-            "SELECT * FROM versions WHERE paper_id = ? ORDER BY id DESC LIMIT 1",
-            (paper_id,),
-        ).fetchone()
+    def latest_version(self, paper_id, *, live_only=True):
+        """The newest version, by default only counting ones that still exist."""
+        query = "SELECT * FROM versions WHERE paper_id = ?"
+        if live_only:
+            query += " AND retired_at IS NULL"
+        row = self.db.execute(query + " ORDER BY id DESC LIMIT 1", (paper_id,)).fetchone()
         return dict(row) if row else None
 
     def history(self, paper_id):
@@ -246,7 +261,7 @@ class Store:
         one, when the paper was first deposited, and which DOI the previous PDF
         carries.
         """
-        versions = self.versions(paper_id)
+        versions = [row for row in self.versions(paper_id) if not row["retired_at"]]
         latest = versions[-1] if versions else None
         return {
             "version_count": len(versions),
@@ -263,11 +278,35 @@ class Store:
             ),
         }
 
-    def version_count(self, paper_id):
-        row = self.db.execute(
-            "SELECT count(*) AS n FROM versions WHERE paper_id = ?", (paper_id,)
+    def version_count(self, paper_id, *, live_only=False):
+        query = "SELECT count(*) AS n FROM versions WHERE paper_id = ?"
+        if live_only:
+            query += " AND retired_at IS NULL"
+        return self.db.execute(query, (paper_id,)).fetchone()["n"]
+
+    # -- a record that no longer exists ------------------------------------
+
+    def retire_version(self, recid, reason=None):
+        """Mark a version as gone on Zenodo.  Idempotent, and says what it did."""
+        version = self.db.execute(
+            "SELECT * FROM versions WHERE recid = ?", (recid,)
         ).fetchone()
-        return row["n"]
+        if version is None:
+            raise KeyError(f"no deposited version with recid {recid}")
+        if version["retired_at"]:
+            return dict(version)
+        self.db.execute(
+            "UPDATE versions SET retired_at = ?, retired_reason = ? WHERE recid = ?",
+            (now(), reason or "retired", recid),
+        )
+        self.db.commit()
+        return dict(self.db.execute(
+            "SELECT * FROM versions WHERE recid = ?", (recid,)).fetchone())
+
+    def all_versions(self):
+        """Every version, retired ones included: what `reconcile` walks."""
+        rows = self.db.execute("SELECT * FROM versions ORDER BY id").fetchall()
+        return [dict(row) for row in rows]
 
     # -- reviews ------------------------------------------------------------
 
@@ -380,6 +419,8 @@ class Store:
             out["abstract"] = version["abstract"]
             out["abstract_lines"] = version["abstract_lines"]
             out["abstract_truncated"] = bool(version["abstract_truncated"])
+            out["retired_at"] = version["retired_at"]
+            out["retired_reason"] = version["retired_reason"]
             history = self.history(review["paper_id"])
             # Which version this is, counted from one, and what came before: the
             # wording "resubmission, version 4" is arithmetic on the store, not a
@@ -432,7 +473,11 @@ class Store:
             " submitted_from, authors, abstract, abstract_lines, abstract_truncated,"
             " submitted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (paper_id, recid, doi, pdf_sha256, pdf_bytes,
-             json.dumps(files) if files is not None else None, submitted_from, now()),
+             json.dumps(files) if files is not None else None, submitted_from,
+             json.dumps(authors) if authors is not None else None,
+             abstract, abstract_lines,
+             None if abstract_truncated is None else int(bool(abstract_truncated)),
+             now()),
         )
         self.db.commit()
         return self.version_with_sha(paper_id, pdf_sha256)
