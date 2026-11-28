@@ -496,7 +496,7 @@ def cmd_review_decide(args):
         if review is None:
             print("no such review", file=sys.stderr)
             return 2
-        if review["status"] != "pending":
+        if review["status"] != "pending" and not getattr(args, "replace", False):
             print(f"this paper was already {review['status']}", file=sys.stderr)
             return 3
         data = store.to_json(review)
