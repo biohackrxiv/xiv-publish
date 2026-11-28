@@ -65,11 +65,16 @@ CREATE TABLE IF NOT EXISTS versions (
     -- not be reviewable.
     retired_at    TEXT,
     retired_reason TEXT,
-    submitted_at  TEXT    NOT NULL,
-    UNIQUE (paper_id, pdf_sha256)
+    submitted_at  TEXT    NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS versions_by_paper ON versions(paper_id, id);
+
+-- "one live version per PDF", not "one version per PDF, ever": a PDF whose record
+-- was deleted on Zenodo can be deposited again, and must be, so the constraint has
+-- to skip the retired rows.  A table-level UNIQUE cannot say that, so it lives here.
+CREATE UNIQUE INDEX IF NOT EXISTS versions_live_pdf
+    ON versions(paper_id, pdf_sha256) WHERE retired_at IS NULL;
 
 -- One row per review request.  The token is what an editor receives by mail, so
 -- it lives here and nowhere else: the mail is the only copy, and a token that
@@ -155,6 +160,7 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         self._add_missing_columns()
+        self._relax_pdf_uniqueness()
         self._import_json_index()
 
     def _add_missing_columns(self):
@@ -173,6 +179,60 @@ class Store:
             present = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
             if column not in present:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        self.db.commit()
+
+    def _relax_pdf_uniqueness(self):
+        """Replace the table-level UNIQUE(paper_id, pdf_sha256) with a partial index.
+
+        SQLite cannot drop a table constraint, so the table is rebuilt once.  Until
+        this existed a re-deposit of a PDF whose record had been deleted failed with
+        an IntegrityError that `submit` reported as a warning and carried on without:
+        the record existed on Zenodo and nowhere else.
+        """
+        columns = [row["name"] for row in self.db.execute("PRAGMA table_info(versions)")]
+        if "retired_at" not in columns:
+            return
+        ddl = (self.db.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'versions'").fetchone()["sql"] or "")
+        if "UNIQUE (paper_id, pdf_sha256)" not in " ".join(ddl.split()):
+            # Already relaxed: just make sure the partial index is there.
+            self.db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS versions_live_pdf"
+                " ON versions(paper_id, pdf_sha256) WHERE retired_at IS NULL")
+            self.db.commit()
+            return
+        self.db.executescript("""
+            PRAGMA foreign_keys = OFF;
+            BEGIN;
+            CREATE TABLE versions_rebuilt (
+                id            INTEGER PRIMARY KEY,
+                paper_id      INTEGER NOT NULL REFERENCES papers(id),
+                recid         INTEGER NOT NULL UNIQUE,
+                doi           TEXT    NOT NULL,
+                pdf_sha256    TEXT    NOT NULL,
+                pdf_bytes     INTEGER,
+                files         TEXT,
+                submitted_from TEXT,
+                authors       TEXT,
+                abstract      TEXT,
+                abstract_lines INTEGER,
+                abstract_truncated INTEGER,
+                retired_at    TEXT,
+                retired_reason TEXT,
+                submitted_at  TEXT    NOT NULL
+            );
+            INSERT INTO versions_rebuilt SELECT id, paper_id, recid, doi, pdf_sha256,
+                pdf_bytes, files, submitted_from, authors, abstract, abstract_lines,
+                abstract_truncated, retired_at, retired_reason, submitted_at
+                FROM versions;
+            DROP TABLE versions;
+            ALTER TABLE versions_rebuilt RENAME TO versions;
+            CREATE INDEX IF NOT EXISTS versions_by_paper ON versions(paper_id, id);
+            CREATE UNIQUE INDEX IF NOT EXISTS versions_live_pdf
+                ON versions(paper_id, pdf_sha256) WHERE retired_at IS NULL;
+            COMMIT;
+            PRAGMA foreign_keys = ON;
+        """)
         self.db.commit()
 
     def close(self):
@@ -436,17 +496,26 @@ class Store:
         return out
 
     def version_number(self, version_id):
-        """This version's position among the paper's versions, counting from one."""
+        """This version's position among the paper's *live* versions, from one.
+
+        Retired versions are not counted: "version 7 of this record" when three of
+        those seven have been deleted is a number no reader can reconcile with what
+        they see on Zenodo, and it disagreed with the history for the same reason.
+        """
         row = self.db.execute(
             "SELECT paper_id FROM versions WHERE id = ?", (version_id,)
         ).fetchone()
         if row is None:
             return None
-        ids = [v["id"] for v in self.versions(row["paper_id"])]
+        live = [v for v in self.versions(row["paper_id"]) if not v["retired_at"]]
+        ids = [v["id"] for v in live]
         try:
             return ids.index(version_id) + 1
         except ValueError:
-            return None
+            # A retired version has no number among the living: fall back to its
+            # place in the full history rather than claiming to be the first.
+            everything = [v["id"] for v in self.versions(row["paper_id"])]
+            return everything.index(version_id) + 1 if version_id in everything else None
 
     # -- writing -----------------------------------------------------------
 

@@ -74,6 +74,15 @@ class RetireTest(unittest.TestCase):
         self.assertEqual(row["abstract_lines"], 12)
         self.assertEqual(row["abstract_truncated"], 1)
 
+    def test_the_version_number_ignores_retired_versions(self):
+        # The mail said "version 7 of this record" while the history said 4: three of
+        # the seven had been deleted, and a reader cannot reconcile that with Zenodo.
+        self.assertEqual(self.store.version_number(
+            self.store.latest_version(self.paper["id"])["id"]), 2)
+        self.store.retire_version(10, "gone")
+        self.assertEqual(self.store.version_number(
+            self.store.latest_version(self.paper["id"])["id"]), 1)
+
     def test_retiring_an_unknown_recid_is_an_error(self):
         with self.assertRaises(KeyError):
             self.store.retire_version(999, "gone")

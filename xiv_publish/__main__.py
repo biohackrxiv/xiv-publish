@@ -26,10 +26,13 @@ import datetime
 import json
 import os
 import secrets
+import sqlite3
 import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.request
+import urllib.error
 from pathlib import Path
 
 from .paper import (PaperError, abstract_excerpt, contribution_key, read_paper, source_files,
@@ -289,6 +292,7 @@ def cmd_submit(args):
         # authoritative URL, which is the submitted one when there is one.
         key=known["key"] if known else None,
     )
+    store_error = None
     try:
         # What the paper said at this version is recorded with it: the review mail
         # names the authors and quotes the abstract, and it has to be composable
@@ -302,8 +306,14 @@ def cmd_submit(args):
                              abstract=excerpt["excerpt"],
                              abstract_lines=excerpt["lines"],
                              abstract_truncated=excerpt["truncated"])
-    except Exception as error:  # IntegrityError: another process recorded this PDF
-        print(f"warning: could not record this version: {error}", file=sys.stderr)
+    except Exception as error:
+        # The record is published by now and cannot be unpublished, but a deposit the
+        # database does not know about is a paper nothing can happen to: no version,
+        # no review, no ledger entry.  Say it in the result, loudly, instead of
+        # carrying on and failing later with "no deposited version with recid N".
+        store_error = f"{type(error).__name__}: {error}"
+        print(f"error: the record was published but not recorded: {store_error}",
+              file=sys.stderr)
 
     if rendered is not None:
         # The rendered PDF lives in a temporary directory and the record has it
@@ -322,6 +332,8 @@ def cmd_submit(args):
         "sha256": sha256,
         "files": [name for _, name in files],
     }
+    if store_error:
+        result["store_error"] = store_error
     if args.json:
         json.dump(result, sys.stdout, indent=2)
         sys.stdout.write("\n")
@@ -544,6 +556,94 @@ def cmd_review_decide(args):
     )
     sys.stdout.write("\n")
     return 0
+
+
+def cmd_adopt(args):
+    """Record a deposit that is on Zenodo but not in the store.
+
+    This is the repair for a deposit that was published while the database refused
+    it -- a real thing that happened: the store's uniqueness spanned versions whose
+    records had been deleted, so a re-deposit of a PDF failed after the publish and
+    the failure was swallowed.  The record exists; the store has to learn about it,
+    or the paper can be neither reviewed nor listed.
+    """
+    status, record = _zenodo_record(args.recid, sandbox=args.sandbox)
+    if status != 200:
+        print(f"Zenodo answers HTTP {status} for record {args.recid}", file=sys.stderr)
+        return 2
+    metadata = record.get("metadata") or {}
+    title = (metadata.get("title") or "").strip()
+    if not title:
+        print("the record has no title, so there is nothing to file it under", file=sys.stderr)
+        return 2
+    doi = record.get("doi") or f"10.5281/zenodo.{args.recid}"
+    conceptrecid = record.get("conceptrecid")
+
+    pdf_path = Path(tempfile.mkdtemp()) / "paper.pdf"
+    got = _download(f"https://zenodo.org/records/{args.recid}/files/paper.pdf", pdf_path,
+                    sandbox=args.sandbox)
+    if got != 200:
+        print(f"could not fetch the deposited PDF (HTTP {got})", file=sys.stderr)
+        return 2
+    sha256 = file_sha256(pdf_path)
+
+    store = Store(args.store, sandbox=args.sandbox)
+    paper = _StorePaper(title, metadata.get("creators") or [], args.repo_url)
+    row = store.record_paper(paper, conceptrecid=conceptrecid,
+                             concept_doi=f"10.5281/zenodo.{conceptrecid}",
+                             submitted_url=args.repo_url)
+    try:
+        store.record_version(row["id"], recid=args.recid, doi=doi, pdf_sha256=sha256,
+                             pdf_bytes=pdf_path.stat().st_size,
+                             submitted_from=args.repo_url or f"zenodo:{args.recid}",
+                             authors=[c.get("name") for c in (metadata.get("creators") or [])
+                                      if c.get("name")],
+                             abstract=args.abstract, abstract_lines=None,
+                             abstract_truncated=None)
+    except sqlite3.IntegrityError as error:
+        print(f"already recorded, or an identical PDF is: {error}", file=sys.stderr)
+        return 3
+    json.dump({"recid": args.recid, "doi": doi, "concept_doi": f"10.5281/zenodo.{conceptrecid}",
+               "sha256": sha256, "paper": row["id"]}, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
+def _download(url, path, *, sandbox=False):
+    """Follow redirects and write the body; returns the final HTTP status."""
+    request = urllib.request.Request(url, headers={"User-Agent": "xiv-publish"})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            Path(path).write_bytes(response.read())
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+    except (urllib.error.URLError, OSError) as error:
+        print(f"{url}: {error}", file=sys.stderr)
+        return 0
+
+
+def _zenodo_record(recid, *, sandbox=False):
+    base = SANDBOX if sandbox else PRODUCTION
+    request = urllib.request.Request(f"{base}/records/{recid}",
+                                     headers={"Accept": "application/json",
+                                              "User-Agent": "xiv-publish"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.status, json.loads(response.read().decode())
+    except urllib.error.HTTPError as error:
+        return error.code, {}
+    except (urllib.error.URLError, OSError):
+        return 0, {}
+
+
+class _StorePaper:
+    """The little bit of a Paper that the store needs: a title and a header."""
+
+    def __init__(self, title, creators, repo_url):
+        self.title = title
+        self.header = {"git_url": repo_url,
+                       "authors": [{"name": c.get("name", "")} for c in creators]}
 
 
 # -- records that stop existing --------------------------------------------
@@ -839,6 +939,14 @@ def main(argv=None):
     reconcile_cmd.add_argument("--push", action="store_true")
     reconcile_cmd.add_argument("--store")
     reconcile_cmd.set_defaults(func=cmd_reconcile)
+
+    adopt_cmd = commands.add_parser(
+        "adopt", help="record a deposit that is on Zenodo but not in the store")
+    adopt_cmd.add_argument("recid", type=int)
+    adopt_cmd.add_argument("--repo-url", help="the repository URL this deposit came from")
+    adopt_cmd.add_argument("--abstract", help="the excerpt, if it is known")
+    adopt_cmd.add_argument("--store")
+    adopt_cmd.set_defaults(func=cmd_adopt)
 
     publish = commands.add_parser("publish", help="publish a draft (registers the DOI)")
     publish.add_argument("deposition_id", type=int)
