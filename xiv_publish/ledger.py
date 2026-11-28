@@ -59,6 +59,30 @@ CONTEXT = {
     }
 }
 
+# The index is a Dataset of parts, not a record, so it needs its own context -- and
+# an inline one, because a generated file that cannot be read without fetching two
+# vocabularies is not an aggregate anybody will use.  The ledger context does not
+# define name/description/hasPart, and declaring it while using those keys is how a
+# JSON-LD document ends up semantically empty: an undefined term is dropped, not
+# guessed.
+INDEX_CONTEXT = {
+    "@context": {
+        "@version": 1.1,
+        "schema": "https://schema.org/",
+        "dcterms": "http://purl.org/dc/terms/",
+        "xsd": "http://www.w3.org/2001/XMLSchema#",
+        "name": "schema:name",
+        "description": "schema:description",
+        "license": {"@id": "schema:license", "@type": "@id"},
+        "dateModified": {"@id": "schema:dateModified", "@type": "xsd:dateTime"},
+        "hasPart": {"@id": "schema:hasPart", "@container": "@set"},
+        "identifier": "dcterms:identifier",
+        "title": "dcterms:title",
+        "dateAccepted": {"@id": "dcterms:dateAccepted", "@type": "xsd:dateTime"},
+        "isVersionOf": {"@id": "dcterms:isVersionOf", "@type": "@id"},
+    }
+}
+
 # The keys a record may use, beyond the JSON-LD keywords.
 TERMS = {key for key in CONTEXT["@context"] if not key.startswith("@")}
 JSONLD_KEYWORDS = {"@context", "@type", "@id"}
@@ -274,6 +298,53 @@ def _push_arguments():
     return ["-c", f"credential.helper={helper}", "push", "--quiet"]
 
 
+def lint_index(document):
+    """The aggregate gets the same treatment as the records: a key it does not
+    define is a key that vanishes, not an error anybody sees."""
+    problems = []
+    # The declared context is the thing that decides what the keys mean, so read it
+    # from the document and not from what this code happens to generate: an index
+    # written by an older version declared the ledger context and used schema.org
+    # keys, which a processor drops.  Checking against our own context would have
+    # blessed exactly that.
+    declared = document.get("@context")
+    if not isinstance(declared, dict):
+        problems.append(
+            "the index must carry its own @context inline (found "
+            f"{declared!r}), so its terms can be checked without fetching anything")
+        context = INDEX_CONTEXT["@context"]
+    else:
+        context = declared
+    defined = {key for key in context if not key.startswith("@")}
+    for key in document:
+        if key in JSONLD_KEYWORDS:
+            continue
+        if key not in defined:
+            problems.append(f"index key {key!r} is not defined in the index context")
+    if document.get("@type") != "schema:Dataset":
+        problems.append("the index must be a schema:Dataset")
+    parts = document.get("hasPart") or []
+    if not isinstance(parts, list):
+        problems.append("hasPart must be a list of parts")
+        return problems
+    for entry in parts:
+        for key in ("@type", "@id", "identifier", "title", "dateAccepted"):
+            if not entry.get(key):
+                problems.append(f"an index entry is missing {key!r}: {entry.get('@id')!r}")
+        if entry.get("@id") and entry.get("identifier") and \
+                entry["@id"] != f"https://doi.org/{entry['identifier']}":
+            problems.append(f"index entry @id {entry['@id']!r} does not match its identifier")
+    modified = document.get("dateModified")
+    if modified is not None:
+        try:
+            parsed = datetime.datetime.fromisoformat(str(modified).replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                problems.append("index dateModified has no timezone")
+        except ValueError:
+            problems.append(f"index dateModified is not a date: {modified!r}")
+    return problems
+
+
 def verify(root):
     """Read every record back: the checks a CI job would run.
 
@@ -297,8 +368,20 @@ def verify(root):
             continue
         expected_doi = path.stem.replace("_", "/", 1)
         problems = lint(record, expect_doi=expected_doi, context=context)
+        declared = record.get("@context")
+        if not isinstance(declared, str) or not declared.endswith("ledger-context.jsonld"):
+            problems.append(f"@context must name the ledger context, found {declared!r}")
         if problems:
             failures.append((str(path), problems))
+
+    index_file = root / "index.json"
+    if index_file.exists():
+        try:
+            problems = lint_index(json.loads(index_file.read_text()))
+        except json.JSONDecodeError as error:
+            problems = [f"not valid JSON: {error}"]
+        if problems:
+            failures.append((str(index_file), problems))
     return failures
 
 
@@ -325,9 +408,10 @@ def index_document(root, *, context_url=None):
         entries.append(entry)
 
     return {
-        "@context": context_url or CONTEXT_URL,
+        "@context": dict(INDEX_CONTEXT["@context"]),
         "@type": "schema:Dataset",
         "@id": "https://index.biohackrxiv.org/ledger.json",
+        "license": "https://creativecommons.org/publicdomain/zero/1.0/",
         "name": "BioHackrXiv accepted preprints",
         "description": ("Every version of every paper this venue has accepted. "
                         "Descriptive metadata is not copied here: resolve the DOI "

@@ -152,6 +152,61 @@ class WriteAndVerifyTest(unittest.TestCase):
             self.assertEqual(record["event"], "withdrawn")
 
 
+class IndexLintTest(unittest.TestCase):
+    """The index is JSON-LD too, and it had the quiet failure mode for real: it
+    declared the ledger context and then used schema.org keys that context does not
+    define, so a processor dropped every one of them."""
+
+    def test_every_key_the_index_uses_is_defined_in_its_own_context(self):
+        with tempfile.TemporaryDirectory() as root:
+            ledger.write(root, ledger.record_for(review()))
+            index = ledger.index_document(root)
+        self.assertEqual(ledger.lint_index(index), [])
+
+    def test_a_term_the_context_does_not_define_is_caught(self):
+        with tempfile.TemporaryDirectory() as root:
+            ledger.write(root, ledger.record_for(review()))
+            index = ledger.index_document(root)
+        index["publicationCount"] = len(index["hasPart"])
+        problems = ledger.lint_index(index)
+        self.assertTrue(any("not defined in the index context" in p for p in problems), problems)
+
+    def test_an_entry_must_carry_what_the_context_promises(self):
+        with tempfile.TemporaryDirectory() as root:
+            ledger.write(root, ledger.record_for(review()))
+            index = ledger.index_document(root)
+        del index["hasPart"][0]["dateAccepted"]
+        self.assertTrue(any("missing 'dateAccepted'" in p for p in ledger.lint_index(index)))
+
+    def test_an_index_from_an_older_version_is_caught(self):
+        # This is the real one, as it was first generated: it declared the ledger
+        # context and used name/description/hasPart, none of which that context
+        # defines.  A processor drops them; this test is why the code no longer
+        # gets to bless it.
+        stale = {
+            "@context": "https://biohackrxiv.org/ns/ledger-context.jsonld",
+            "@type": "schema:Dataset",
+            "@id": "https://index.biohackrxiv.org/ledger.json",
+            "name": "BioHackrXiv accepted preprints",
+            "hasPart": [],
+        }
+        problems = ledger.lint_index(stale)
+        self.assertTrue(any("inline" in p for p in problems), problems)
+
+    def test_verify_checks_the_index_alongside_the_records(self):
+        with tempfile.TemporaryDirectory() as root:
+            ledger.write(root, ledger.record_for(review()))
+            (Path(root) / "index.json").write_text(json.dumps(ledger.index_document(root)))
+            self.assertEqual(ledger.verify(root), [])
+
+            index = ledger.index_document(root)
+            index["hasPart"][0]["@id"] = "https://doi.org/10.5281/zenodo.999"
+            (Path(root) / "index.json").write_text(json.dumps(index))
+            failures = ledger.verify(root)
+            self.assertEqual(len(failures), 1)
+            self.assertTrue(failures[0][0].endswith("index.json"))
+
+
 class IndexTest(unittest.TestCase):
     def test_the_index_lists_accepted_papers_and_skips_withdrawn_ones(self):
         with tempfile.TemporaryDirectory() as root:
