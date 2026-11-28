@@ -1,0 +1,70 @@
+/*
+ * The review state machine: what a deposited paper's acceptance can be, and what
+ * moves it.  This is the half of the workflow with real state, so it gets its own
+ * picture -- in the overview it is four boxes and a parallelogram, which hides the
+ * two things that matter:
+ *
+ *   - an acceptance can be *changed* for seven days, and a change is a second
+ *     decision that keeps the first one (the mail says "ACCEPTED (was REJECTED)");
+ *   - a decision is about a deposited *version*, so the states hang off a record,
+ *     and a record that Zenodo has deleted takes the version out of play entirely.
+ *
+ *   dot -Tsvg review.dot -o review.svg
+ *   dot -Tpng -Gdpi=150 review.dot -o review.png
+ */
+digraph review {
+    graph [rankdir=LR, splines=true, nodesep=0.35, ranksep=0.55,
+           fontname="Helvetica", fontsize=11, pad=0.3, labelloc="t", labeljust="l",
+           label="The review of one deposited version\nsolid = an editor acting    dashed = the system, or a repair"];
+
+    node [fontname="Helvetica", fontsize=10, shape=box, style="rounded,filled",
+          fillcolor="#eef3f8", color="#34495e", penwidth=1.1];
+    edge [fontname="Helvetica", fontsize=9, color="#34495e", arrowsize=0.7];
+
+    /* the states */
+    deposited [label="deposited\nrecid · version DOI · sha256", shape=cylinder,
+               fillcolor="#fdf2e9"];
+    pending   [label="PENDING\nthe board has the link", style="rounded,filled,bold",
+               fillcolor="#fff8e1", penwidth=2];
+    accepted  [label="ACCEPTED\nin the ledger, in the index", style="rounded,filled,bold",
+               fillcolor="#dff0d8", penwidth=2];
+    rejected  [label="REJECTED\nnot in the ledger", style="rounded,filled,bold",
+               fillcolor="#fdecea", penwidth=2];
+    withdrawn [label="WITHDRAWN\nkeeps dateAccepted,\nsays why", style="rounded,filled,bold",
+               fillcolor="#eceff1", penwidth=2];
+    retired   [label="RETIRED\nZenodo answers 410", shape=note, fillcolor="#eceff1"];
+
+    /* what the system does at each transition */
+    mint      [label="mint the token\n(one per version)", shape=note, fillcolor="#f5f5f5"];
+    mail_dec  [label="decision mail\nwhich says what changed", shape=note, fillcolor="#f5f5f5"];
+    ledger_in [label="write papers/<doi>.jsonld\ncommit, push", shape=note, fillcolor="#f5f5f5"];
+    ledger_out[label="rewrite as withdrawn\ncommit, push", shape=note, fillcolor="#f5f5f5"];
+
+    /* entering */
+    deposited -> pending [penwidth=2, label="  Submit to BioHackrXiv"];
+    mint      -> pending [style=dashed, arrowhead=none, label="  before the mail"];
+
+    /* the first decision */
+    pending -> accepted [penwidth=2, label="  Accept"];
+    pending -> rejected [penwidth=2, label="  Reject"];
+
+    /* a decision can be changed, for a while -- drawn as one edge both ways, because
+       two edges between the same pair of nodes put their labels on top of each other */
+    accepted -> rejected [penwidth=2, style=dashed, dir=both, color="#7d3c98",
+                          label="  changed within 7 days,\n  either way; both decisions\n  are kept"];
+
+    accepted -> withdrawn [style=dashed, label="  record deleted\n  on Zenodo"];
+
+    /* the consequences */
+    accepted -> ledger_in [penwidth=2, style=dashed];
+    ledger_in -> accepted [style=invis];
+    rejected -> mail_dec [penwidth=2, style=dashed];
+    accepted -> mail_dec [penwidth=2, style=dashed];
+    withdrawn -> ledger_out [style=dashed];
+
+    /* a record that stops existing */
+    deposited -> retired [style=dashed, label=" (410)"];
+    retired -> deposited [style=dashed, label="  resubmit:\n  a new version", constraint=false];
+
+    { rank=same; accepted; rejected; }
+}

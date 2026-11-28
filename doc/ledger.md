@@ -3,6 +3,11 @@
 One JSON-LD file per **accepted version**, in a git repository. Append by
 committing; the git history is the audit trail.
 
+![the workflow](UML/workflow.svg)
+
+The picture is `doc/UML/workflow.dot`; the review states on their own are in
+`doc/UML/review.dot`.  Regenerate both with `make -C doc/UML`.
+
 ## What it is for
 
 The ledger answers one question that Zenodo cannot: **which exact PDF did this

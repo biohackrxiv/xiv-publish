@@ -5,15 +5,23 @@ publications. It is written for biohackrxiv.org; the same machinery is meant to
 be generalisable to other publishing systems, so the BioHackrXiv-specific parts
 should stay in configuration and templates rather than in the core.
 
-**Status: the transport works and the preview service has a Submit button; the
-publishing service does not exist yet.**  What is implemented (in Python,
-`xiv_publish/`) is the deposit path end to end: read a paper, decide from a local
-database whether it is new, render its concept DOI into the PDF, upload the PDF
-and its sources, publish, and refuse to deposit a PDF that has not changed.  What
-is not implemented is the reviewer, the authors owning their deposits, and the
-service the open questions below describe.  The rest of this file records what
+**Status: the deposit path, the review flow and the ledger work; the index and the
+OAI feed do not exist yet.**  Implemented in `xiv_publish/`: read a paper, decide
+from a local database whether it is new, render its concept DOI into the PDF, upload
+the PDF and its sources, publish, and refuse to deposit a PDF that has not changed;
+mint an editor's token and ask the board to review it; record a decision once or
+change it within seven days; mail both; write one JSON-LD record per acceptance into
+the ledger repository and push it; and repair the versions whose Zenodo records have
+been deleted.  Not implemented: the `/oai` feed for Europe PMC, the index update as a
+transactional outbox, and the Europe PMC application.  The rest of this file records what
 the system is for and what the existing pieces already do, so that the design
 starts from the code we have rather than from a blank page.
+
+![the workflow](doc/UML/workflow.svg)
+
+`doc/UML/` holds the Graphviz sources (`workflow.dot` for the whole path,
+`review.dot` for the review's states), the generated `.svg` and `.png`, and a
+`Makefile` that regenerates them.
 
 ## Background
 

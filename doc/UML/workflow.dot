@@ -1,0 +1,92 @@
+/*
+ * The BioHackrXiv publishing workflow.
+ *
+ *   dot -Tsvg workflow.dot -o workflow.svg
+ *   dot -Tpng -Gdpi=150 workflow.dot -o workflow.png
+ *
+ * Read it left to right in time, top to bottom in responsibility:
+ *
+ *   the top lane      what the author does
+ *   the middle lane   what the preview service does: pages, and the database
+ *   the bottom lane   what xiv-publish does: everything that leaves the building
+ *                     (Zenodo, mail, the ledger repository, git)
+ *
+ * Two things the picture exists to make obvious, because they are what is easy to
+ * get wrong and expensive to discover later:
+ *
+ *   1. There are TWO decisions.  Depositing puts a PDF in a record; asking the board
+ *      to review it is a separate act, and a paper can be deposited and never
+ *      reviewed.
+ *   2. The dotted boundary is the whole architecture: the preview server renders
+ *      pages and owns the database, and everything that talks to the outside world
+ *      is on the tool's side of it.
+ *
+ * Shapes: box = a step, cylinder = a store, note = something a human reads,
+ * parallelogram = a decision.  Thick = the ordinary path, dashed = a repair.
+ */
+digraph bhxiv {
+    graph [rankdir=TB, splines=true, nodesep=0.30, ranksep=0.50,
+           fontname="Helvetica", fontsize=11, pad=0.3, newrank=true,
+           labelloc="t", labeljust="l",
+           label="BioHackrXiv: from a paper repository to a published, reviewed, listed preprint\nthick = the ordinary path    dashed = a repair    green pages and the database belong to the preview service; blue and pale boxes are xiv-publish"];
+
+    node [fontname="Helvetica", fontsize=10, shape=box, style="rounded,filled",
+          fillcolor="#eef3f8", color="#34495e", penwidth=1.1];
+    edge [fontname="Helvetica", fontsize=9, color="#34495e", arrowsize=0.7];
+
+    /* ---------------------------------------------------------------- author */
+    author [label="Author\na repository with paper.md", fillcolor="#f2f2f2"];
+
+    /* ------------------------------------------------------- preview service */
+    render  [label="render the PDF\nreproducible: same sources →\nsame sha256"];
+    preview [label="preview page\nthe PDF in a frame,\nwith its sha256", fillcolor="#dff0d8"];
+    token   [label="token screen\nthe author's own Zenodo\ntoken, for this request", shape=note, fillcolor="#fff8e1"];
+    store   [label="submissions.sqlite\npapers · versions\nreviews · decisions", shape=cylinder, fillcolor="#eceff1"];
+    editor  [label="editor page   /editor/<token>/<doi>\nthe PDF · Accept · Reject · comment", fillcolor="#dff0d8"];
+
+    /* ------------------------------------------------------------------ tool */
+    deposit  [label="deposit\ncreate · new version ·\nnothing (same sha256)", fillcolor="#e8f4fd"];
+    request  [label="review request mail\nthe editor link is a token", fillcolor="#e8f4fd"];
+    decide   [label="record the decision\nonce, changeable for 7 days", shape=parallelogram, fillcolor="#fff8e1"];
+    notify   [label="decision mail\nto board and submitter", fillcolor="#e8f4fd"];
+    record   [label="write papers/<doi>.jsonld\nand commit", fillcolor="#e8f4fd"];
+    reconcile[label="reconcile: ask Zenodo\nwhether each record still\nexists, retire the ghosts", fillcolor="#fdecea"];
+
+    /* ----------------------------------------------------------------- world */
+    zenodo [label="Zenodo\ntruth about the paper\n(title · authors · abstract · files)", shape=cylinder, fillcolor="#fdf2e9"];
+    board  [label="editorial board\nmailbox", shape=note, fillcolor="#fdf2e9"];
+    ledger [label="bhxiv-list-publications\ntruth about the acceptance", shape=cylinder, fillcolor="#fdf2e9"];
+    ci     [label="CI: verify every record\nregenerate index.json", fillcolor="#f2f2f2"];
+    index  [label="index.json  →  /oai  →  Europe PMC", shape=note, fillcolor="#f2f2f2"];
+
+    /* ------------------------------------------------------- the ordinary path */
+    author  -> render  [penwidth=2];
+    render  -> preview [penwidth=2];
+    preview -> token   [penwidth=2, label="  Submit to Zenodo"];
+    token   -> deposit [penwidth=2, label="  the record lands in\n  the author's account"];
+    deposit -> zenodo  [penwidth=2];
+    deposit -> store   [penwidth=2, label="  recid · DOI · sha256\n  authors · abstract"];
+
+    preview -> request [penwidth=2, label="  Submit to BioHackrXiv\n  (a second decision)"];
+    request -> board   [penwidth=2];
+    request -> store   [penwidth=2, style=dashed, label="  mints the token\n  before it is sent"];
+    board   -> editor  [penwidth=2, label="  follows the link"];
+    editor  -> decide  [penwidth=2];
+    decide  -> store   [penwidth=2];
+    decide  -> notify  [penwidth=2];
+    notify  -> board   [penwidth=2];
+
+    decide  -> record  [penwidth=2, label="  accept"];
+    record  -> ledger  [penwidth=2];
+    ledger  -> ci      [penwidth=2];
+    ci      -> index   [penwidth=2];
+
+    /* --------------------------------------------------------------- the repairs */
+    reconcile -> zenodo [style=dashed, dir=back, label="  HTTP 410?"];
+    reconcile -> store  [style=dashed, label="  retired: no duplicate check,\n  no new version built on it"];
+    reconcile -> ledger [style=dashed, label="  withdrawn record,\n  keeping dateAccepted"];
+    decide    -> record [style=dashed, label="  reject after an\n  acceptance: withdraw"];
+    deposit   -> store  [style=dashed, label="  if the write failed:\n  adopt <recid>", constraint=false];
+
+    /* ------------------------------------------------------------ the boundary */
+}
