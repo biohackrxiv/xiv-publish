@@ -542,6 +542,10 @@ def cmd_review_decide(args):
     result = _send(subject, body, _recipients(args.mail_to), dry_run=args.dry_run)
     json.dump(
         {
+            # The whole review, not just the verdict: a caller that re-renders its page
+            # from this needs the token and the DOI too, and a summary missing them
+            # produced an iframe pointed at /editor//pdf.
+            "review": data,
             "status": data["status"],
             "ledger": ledger_result,
             "decision": data["decision"],
