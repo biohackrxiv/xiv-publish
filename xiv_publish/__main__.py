@@ -493,10 +493,11 @@ def cmd_review_decide(args):
         print(str(error), file=sys.stderr)
         return 3
     data = store.to_json(review)
-    subject, body = notices.decision(data, comment=args.comment, base_url=args.base_url)
-    result = _send(subject, body, _recipients(args.mail_to), dry_run=args.dry_run)
-    # An acceptance is a public fact, so it goes into the ledger before the mail
-    # says so -- the same order as everywhere else: the record first.
+    # An acceptance is a public fact, so the ledger is written BEFORE the mail that
+    # announces it -- and the mail carries the record, because the people who have
+    # to answer questions about this paper later should not have to go looking for
+    # it.  A ledger that cannot be written is said so in the message rather than
+    # failing the decision: the store already has it.
     ledger_result = None
     if getattr(args, "ledger", None) and data["status"] == "accepted":
         try:
@@ -507,8 +508,11 @@ def cmd_review_decide(args):
                 f"Accepted {data['doi']}: {data['title']}",
                 push=getattr(args, "push", False) and not args.dry_run,
             )
-        except ledger.LedgerError as error:
+        except (ledger.LedgerError, OSError) as error:
             ledger_result = {"error": str(error)}
+    subject, body = notices.decision(data, comment=args.comment, base_url=args.base_url,
+                                     ledger=ledger_result)
+    result = _send(subject, body, _recipients(args.mail_to), dry_run=args.dry_run)
     json.dump(
         {
             "status": data["status"],
@@ -557,7 +561,6 @@ def cmd_ledger_append(args):
     except ledger.LedgerError as error:
         print(str(error), file=sys.stderr)
         return 1
-    result["record"] = record
     json.dump(result, sys.stdout, indent=2)
     sys.stdout.write("\n")
     return 0

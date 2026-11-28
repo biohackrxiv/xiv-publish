@@ -220,7 +220,10 @@ def write(root, record, *, commit_message=None, push=False):
     path = path_for(record["identifier"], root)
     path.write_text(json.dumps(record, indent=2) + "\n")
 
-    result = {"path": str(path), "committed": False, "pushed": False}
+    # The record travels back with the result: a caller that announces the
+    # acceptance (a mail, a page) needs the thing it just wrote, not a promise to
+    # write it.
+    result = {"path": str(path), "record": record, "committed": False, "pushed": False}
     if commit_message:
         result.update(_git(root, record, commit_message, push=push))
     return result
@@ -242,6 +245,10 @@ def _git(root, record, message, *, push=False):
         commit = run("commit", "--quiet", "-m", message)
         out = {"committed": commit.returncode == 0,
                "git_output": (commit.stdout + commit.stderr).strip()}
+        if out["committed"]:
+            head = run("rev-parse", "--short", "HEAD")
+            if head.returncode == 0:
+                out["commit"] = head.stdout.strip()
         if push and out["committed"]:
             pushed = run("push", "--quiet")
             out["pushed"] = pushed.returncode == 0

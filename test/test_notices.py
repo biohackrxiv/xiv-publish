@@ -125,6 +125,27 @@ class DecisionTest(unittest.TestCase):
         self.assertIn("First line.", body)
         self.assertIn("Second paragraph.", body)
 
+    def test_the_ledger_record_travels_with_the_decision(self):
+        record = {"@id": "https://doi.org/10.5281/zenodo.2", "identifier": "10.5281/zenodo.2",
+                  "event": "accepted", "title": "A paper"}
+        ledger = {"path": "/ledger/papers/10.5281_zenodo.2.json", "committed": True,
+                  "commit": "abc1234", "record": record}
+        _, body = notices.decision(review(status="accepted"), comment="fine",
+                                   base_url="", ledger=ledger)
+        self.assertIn("Ledger record", body)
+        self.assertIn("/ledger/papers/10.5281_zenodo.2.json", body)
+        self.assertIn("Commit: abc1234", body)
+        self.assertIn('"identifier": "10.5281/zenodo.2"', body)
+
+    def test_a_ledger_that_could_not_be_written_is_said_so(self):
+        _, body = notices.decision(review(status="accepted"), comment=None, base_url="",
+                                   ledger={"error": "git push failed"})
+        self.assertIn("NOT written: git push failed", body)
+
+    def test_a_rejection_carries_no_ledger_section(self):
+        _, body = notices.decision(review(status="rejected"), comment="no", base_url="")
+        self.assertNotIn("Ledger record", body)
+
     def test_no_comment_is_said_rather_than_left_blank(self):
         _, body = notices.decision(review(status="rejected"), comment=None, base_url="")
         self.assertIn("(none)", body)

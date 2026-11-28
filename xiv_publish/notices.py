@@ -18,6 +18,7 @@ Three things are said deliberately:
 from __future__ import annotations
 
 import datetime
+import json
 import textwrap
 
 SIGNATURE = "BioHackrXiv preview service"
@@ -120,7 +121,31 @@ def review_request(review, base_url):
     return subject, body + "\n", editor_url
 
 
-def decision(review, *, comment=None, base_url="", decided_at=None):
+def ledger_section(ledger):
+    """The record as it was written, for the people who will be asked about it later.
+
+    A decision is announced with the thing that makes it checkable: the file it went
+    into, the commit, and the record itself.  Anyone who later wonders what exactly
+    was accepted has it in the message rather than in a repository they must find.
+    """
+    if not ledger:
+        return []
+    if ledger.get("error"):
+        return ["", "Ledger record", "-" * 60,
+                "  NOT written: " + str(ledger["error"])]
+    record = ledger.get("record") or {}
+    where = [f"  File:   {ledger.get('path')}"]
+    if ledger.get("commit"):
+        where.append(f"  Commit: {ledger['commit']}")
+    if ledger.get("committed") is False:
+        where.append("  (written to disk, not committed: "
+                     + (ledger.get("git_output") or "git did not run") + ")")
+    body = json.dumps(record, indent=2)
+    return ["", "Ledger record", "-" * 60, *where, "",
+            *["  " + line for line in body.splitlines()], ""]
+
+
+def decision(review, *, comment=None, base_url="", decided_at=None, ledger=None):
     """The message that says what the board decided."""
     verb = "ACCEPTED" if review.get("status") == "accepted" else "REJECTED"
     subject = f"[BioHackrXiv] {verb}: {review.get('title') or review.get('doi')} ({review.get('doi')})"
@@ -146,6 +171,7 @@ def decision(review, *, comment=None, base_url="", decided_at=None):
             *comment_lines,
             "",
             *(["The decision as recorded: " + editor_url] if editor_url else []),
+            *ledger_section(ledger),
             "-- ",
             SIGNATURE,
         ]
