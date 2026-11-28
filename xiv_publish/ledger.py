@@ -1,0 +1,315 @@
+"""The ledger of accepted papers.
+
+One file per accepted *version*, written as JSON-LD so that the record means
+something to a consumer that has never heard of us: the subject is the DOI, so a
+triples store, an OAI harvester or a funder registry merges the file with whatever
+else it knows about that DOI instead of filing it in a separate silo.
+
+The vocabulary is Dublin Core Terms, which is what actually has predicates for
+this: ``dcterms:title``, ``dcterms:identifier``, ``dcterms:isVersionOf``,
+``dcterms:dateAccepted``.  schema.org supplies only the type, because
+``dcterms:type`` has no notion of a scholarly article.
+
+What is deliberately absent: authors, abstract, licence, files, publication date,
+the event a paper belongs to.  Those are Zenodo's facts and the DOI resolves to
+them; copying them here would create a second version of the truth that goes stale
+the moment somebody edits metadata on a published record.
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+# Where an external consumer can fetch the context.  Until that address answers,
+# the copy inside the ledger repository is the authority, and it is written by
+# `write` on every append, so the two cannot drift.
+CONTEXT_URL = os.environ.get(
+    "BHXIV_LEDGER_CONTEXT",
+    "https://biohackrxiv.org/ns/ledger-context.jsonld",
+)
+
+CONTEXT = {
+    "@context": {
+        "@version": 1.1,
+        "@protected": True,
+        "dcterms": "http://purl.org/dc/terms/",
+        "dcmitype": "http://purl.org/dc/dcmitype/",
+        "schema": "https://schema.org/",
+        "bhxiv": "https://biohackrxiv.org/ns#",
+        "xsd": "http://www.w3.org/2001/XMLSchema#",
+
+        "title": "dcterms:title",
+        "identifier": "dcterms:identifier",
+        "isVersionOf": {"@id": "dcterms:isVersionOf", "@type": "@id"},
+        "publisher": "dcterms:publisher",
+        "type": {"@id": "dcterms:type", "@type": "@vocab"},
+        "description": "dcterms:description",
+        "dateAccepted": {"@id": "dcterms:dateAccepted", "@type": "xsd:dateTime"},
+        "dateWithdrawn": {"@id": "bhxiv:dateWithdrawn", "@type": "xsd:dateTime"},
+
+        "event": {"@id": "bhxiv:ledgerEvent", "@type": "@vocab"},
+        "accepted": "bhxiv:Accepted",
+        "withdrawn": "bhxiv:Withdrawn",
+        "pdfSha256": "bhxiv:pdfSha256",
+        "Text": "dcmitype:Text",
+    }
+}
+
+# The keys a record may use, beyond the JSON-LD keywords.
+TERMS = {key for key in CONTEXT["@context"] if not key.startswith("@")}
+JSONLD_KEYWORDS = {"@context", "@type", "@id"}
+
+# pdfSha256 is required rather than optional: an acceptance that does not name the
+# bytes it accepted cannot notice the record's files being replaced.
+REQUIRED = ("@context", "@type", "@id", "identifier", "title", "dateAccepted",
+            "event", "pdfSha256")
+EVENTS = {"accepted", "withdrawn"}
+
+DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class LedgerError(RuntimeError):
+    """A record could not be written, or does not hold up when read back."""
+
+
+def context_document():
+    return dict(CONTEXT)
+
+
+def path_for(doi, root):
+    """Where a DOI's record lives: the slash flattened, one file per version.
+
+    One file per DOI and not one append-only list, because two acceptances landing
+    at the same time must not conflict, and because a withdrawal then shows up as a
+    diff to the one file that describes that paper.
+    """
+    if not DOI_RE.match(doi or ""):
+        raise LedgerError(f"not a DOI: {doi!r}")
+    return Path(root) / "papers" / (doi.replace("/", "_") + ".json")
+
+
+def record_for(review, *, event="accepted", note=None, accepted_at=None,
+               context_url=None):
+    """The ledger record for a decided review, in the terms of the context.
+
+    Everything here is a fact the store holds.  `review` is what
+    Store.to_json returns, so a record cannot claim something the database does
+    not also say.
+    """
+    doi = review.get("doi")
+    if not doi:
+        raise LedgerError("this review has no DOI, so there is nothing to record")
+    status = review.get("status")
+    if event == "accepted" and status not in (None, "accepted"):
+        raise LedgerError(f"this review is {status}, not accepted")
+    if event not in EVENTS:
+        raise LedgerError(f"unknown ledger event: {event!r}")
+
+    record = {
+        "@context": context_url or CONTEXT_URL,
+        "@type": "schema:ScholarlyArticle",
+        "@id": f"https://doi.org/{doi}",
+        "identifier": doi,
+        "title": review.get("title") or "",
+        "type": "Text",
+        "publisher": "BioHackrXiv",
+        "event": event,
+        "dateAccepted": accepted_at or review.get("decided_at") or review.get("accepted_at"),
+        "pdfSha256": review.get("pdf_sha256"),
+    }
+    concept = review.get("concept_doi")
+    if concept:
+        record["isVersionOf"] = f"https://doi.org/{concept}"
+    if event == "withdrawn":
+        record["dateWithdrawn"] = (
+            review.get("withdrawn_at") or
+            datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        )
+        if note:
+            record["description"] = note
+    return record
+
+
+def lint(record, *, expect_doi=None, context=None):
+    """What a reader would trip over.  Returned as a list of sentences.
+
+    JSON-LD fails quietly: a misspelled key is not an error, it is a new property
+    nobody understands, so a record can look fine and say nothing.  This is the
+    check that catches that, and it needs no JSON-LD library -- the context is
+    right here, so whether a key is defined is a set membership question.
+    """
+    problems = []
+    context = context or CONTEXT["@context"]
+    defined = {key for key in context if not key.startswith("@")}
+
+    for key in record:
+        if key in JSONLD_KEYWORDS:
+            continue
+        if key not in defined:
+            problems.append(f"key {key!r} is not defined in the ledger context "
+                            f"(a typo here would be silently meaningless)")
+
+    for key in REQUIRED:
+        if key not in record or record[key] in (None, ""):
+            problems.append(f"missing required field {key!r}")
+
+    doi = record.get("identifier")
+    if doi is not None and not DOI_RE.match(str(doi)):
+        problems.append(f"identifier is not a DOI: {doi!r}")
+    if doi and record.get("@id") != f"https://doi.org/{doi}":
+        problems.append(f"@id {record.get('@id')!r} does not match identifier {doi!r}")
+    if expect_doi and doi != expect_doi:
+        problems.append(f"identifier {doi!r} does not match the file name's {expect_doi!r}")
+
+    event = record.get("event")
+    if event is not None and event not in EVENTS:
+        problems.append(f"event {event!r} is not one of {sorted(EVENTS)}")
+
+    for key in ("dateAccepted", "dateWithdrawn"):
+        value = record.get(key)
+        if value is None:
+            if key == "dateWithdrawn" and event == "withdrawn":
+                problems.append("a withdrawal needs dateWithdrawn")
+            continue
+        if not isinstance(value, str):
+            problems.append(f"{key} must be a string in xsd:dateTime form")
+            continue
+        try:
+            parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            problems.append(f"{key} is not an ISO 8601 date: {value!r}")
+            continue
+        if parsed.tzinfo is None:
+            problems.append(f"{key} has no timezone: {value!r}")
+
+    sha = record.get("pdfSha256")
+    if sha is not None and not SHA256_RE.match(str(sha)):
+        # The JSON index this replaced used "unknown:<recid>" where no file was
+        # ever hashed; carrying that into the ledger would name no bytes at all.
+        problems.append(f"pdfSha256 is not a sha256 digest: {sha!r}")
+
+    concept = record.get("isVersionOf")
+    if concept is not None and not str(concept).startswith("https://doi.org/"):
+        problems.append(f"isVersionOf must be a DOI URL: {concept!r}")
+
+    return problems
+
+
+def write(root, record, *, commit_message=None, push=False):
+    """Write one record (and the context, if it is missing) and optionally commit.
+
+    Writing the context next to the records is not cosmetic: the records point at
+    a URL, and a ledger whose only copy of its own vocabulary was a website would
+    be unreadable the day the website changed.
+    """
+    root = Path(root)
+    problems = lint(record)
+    if problems:
+        raise LedgerError("refusing to write an invalid record: " + "; ".join(problems))
+
+    (root / "papers").mkdir(parents=True, exist_ok=True)
+    context_file = root / "ledger-context.jsonld"
+    if not context_file.exists():
+        context_file.write_text(json.dumps(context_document(), indent=2) + "\n")
+
+    path = path_for(record["identifier"], root)
+    path.write_text(json.dumps(record, indent=2) + "\n")
+
+    result = {"path": str(path), "committed": False, "pushed": False}
+    if commit_message:
+        result.update(_git(root, record, commit_message, push=push))
+    return result
+
+
+def _git(root, record, message, *, push=False):
+    """Commit the record.  A git failure is reported, never raised: the acceptance
+    itself is in the database already, and the file is on disk either way."""
+    path = path_for(record["identifier"], root)
+
+    def run(*args):
+        return subprocess.run(["git", "-C", str(root), *args],
+                              capture_output=True, text=True)
+
+    try:
+        if not (root / ".git").exists():
+            run("init", "--quiet")
+        run("add", "ledger-context.jsonld", str(path))
+        commit = run("commit", "--quiet", "-m", message)
+        out = {"committed": commit.returncode == 0,
+               "git_output": (commit.stdout + commit.stderr).strip()}
+        if push and out["committed"]:
+            pushed = run("push", "--quiet")
+            out["pushed"] = pushed.returncode == 0
+            if not out["pushed"]:
+                out["git_output"] += " | push failed: " + (pushed.stderr or "").strip()
+        return out
+    except (OSError, subprocess.SubprocessError) as error:
+        return {"committed": False, "git_output": f"{type(error).__name__}: {error}"}
+
+
+def verify(root):
+    """Read every record back: the checks a CI job would run.
+
+    Returns a list of (path, problems); empty means the ledger holds together.
+    """
+    root = Path(root)
+    context_file = root / "ledger-context.jsonld"
+    context = CONTEXT["@context"]
+    if context_file.exists():
+        try:
+            context = json.loads(context_file.read_text()).get("@context", context)
+        except json.JSONDecodeError as error:
+            return [(str(context_file), [f"the context is not valid JSON: {error}"])]
+
+    failures = []
+    for path in sorted((root / "papers").glob("*.json")):
+        try:
+            record = json.loads(path.read_text())
+        except json.JSONDecodeError as error:
+            failures.append((str(path), [f"not valid JSON: {error}"]))
+            continue
+        expected_doi = path.stem.replace("_", "/", 1)
+        problems = lint(record, expect_doi=expected_doi, context=context)
+        if problems:
+            failures.append((str(path), problems))
+    return failures
+
+
+def index_document(root, *, context_url=None):
+    """The generated aggregate: what a harvester reads instead of walking the files."""
+    root = Path(root)
+    entries = []
+    for path in sorted((root / "papers").glob("*.json")):
+        try:
+            record = json.loads(path.read_text())
+        except json.JSONDecodeError:
+            continue
+        if record.get("event") != "accepted":
+            continue
+        entry = {
+            "@type": "ScholarlyArticle",
+            "@id": record.get("@id"),
+            "identifier": record.get("identifier"),
+            "title": record.get("title"),
+            "dateAccepted": record.get("dateAccepted"),
+        }
+        if record.get("isVersionOf"):
+            entry["isVersionOf"] = record["isVersionOf"]
+        entries.append(entry)
+
+    return {
+        "@context": context_url or CONTEXT_URL,
+        "@type": "schema:Dataset",
+        "@id": "https://index.biohackrxiv.org/ledger.json",
+        "name": "BioHackrXiv accepted preprints",
+        "description": ("Every version of every paper this venue has accepted. "
+                        "Descriptive metadata is not copied here: resolve the DOI "
+                        "for authors, abstract, licence and files."),
+        "dateModified": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "hasPart": entries,
+    }

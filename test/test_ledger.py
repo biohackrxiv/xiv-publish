@@ -1,0 +1,170 @@
+"""The ledger of accepted papers: what a record says, and what it refuses to say.
+
+Run with the tool's own interpreter:
+
+    . ~/.local/share/preview/profile/etc/profile
+    python3 -m unittest discover -s test -v
+"""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from xiv_publish import ledger
+
+
+def review(**overrides):
+    base = {
+        "doi": "10.5281/zenodo.24497647",
+        "concept_doi": "10.5281/zenodo.24466632",
+        "title": "A paper",
+        "status": "accepted",
+        "decided_at": "2026-11-28T09:00:24+00:00",
+        "pdf_sha256": "c9169ada1a5e53aeb839dda6907977269b35442a2b1500c4c9f205dcc635106c",
+    }
+    base.update(overrides)
+    return base
+
+
+class RecordTest(unittest.TestCase):
+    def test_record_says_the_acceptance_and_points_at_zenodo(self):
+        record = ledger.record_for(review())
+        self.assertEqual(record["identifier"], "10.5281/zenodo.24497647")
+        self.assertEqual(record["@id"], "https://doi.org/10.5281/zenodo.24497647")
+        self.assertEqual(record["isVersionOf"], "https://doi.org/10.5281/zenodo.24466632")
+        self.assertEqual(record["event"], "accepted")
+        self.assertEqual(record["publisher"], "BioHackrXiv")
+        self.assertEqual(record["dateAccepted"], "2026-11-28T09:00:24+00:00")
+
+    def test_descriptive_metadata_is_not_copied(self):
+        # Zenodo is the source of truth for these; a copy here would go stale.
+        record = ledger.record_for(review())
+        for absent in ("authors", "abstract", "license", "files", "publication_date"):
+            self.assertNotIn(absent, record)
+
+    def test_a_rejected_review_is_not_accepted_into_the_ledger(self):
+        with self.assertRaises(ledger.LedgerError):
+            ledger.record_for(review(status="rejected"))
+
+    def test_withdrawal_keeps_the_acceptance_and_adds_the_date(self):
+        record = ledger.record_for(review(), event="withdrawn",
+                                   note="Accepted in error.", accepted_at="2026-11-20T10:00:00+00:00")
+        self.assertEqual(record["event"], "withdrawn")
+        self.assertEqual(record["dateAccepted"], "2026-11-20T10:00:00+00:00")
+        self.assertTrue(record["dateWithdrawn"].startswith("20"))
+        self.assertEqual(record["description"], "Accepted in error.")
+
+
+class PathTest(unittest.TestCase):
+    def test_one_file_per_version_with_the_slash_flattened(self):
+        path = ledger.path_for("10.5281/zenodo.24497647", "/ledger")
+        self.assertEqual(path, Path("/ledger/papers/10.5281_zenodo.24497647.json"))
+
+    def test_two_versions_of_one_paper_are_two_files(self):
+        first = ledger.path_for("10.5281/zenodo.1", "/ledger")
+        second = ledger.path_for("10.5281/zenodo.2", "/ledger")
+        self.assertNotEqual(first, second, "a new version needs its own acceptance")
+
+    def test_something_that_is_not_a_doi_is_refused(self):
+        with self.assertRaises(ledger.LedgerError):
+            ledger.path_for("not-a-doi", "/ledger")
+
+
+class LintTest(unittest.TestCase):
+    """JSON-LD fails quietly, which is why these checks exist at all."""
+
+    def test_a_good_record_passes(self):
+        self.assertEqual(ledger.lint(ledger.record_for(review())), [])
+
+    def test_a_misspelled_key_is_caught(self):
+        record = ledger.record_for(review())
+        record["pdf_sha_256"] = record.pop("pdfSha256")
+        problems = ledger.lint(record)
+        self.assertTrue(any("not defined in the ledger context" in p for p in problems), problems)
+        self.assertTrue(any("pdfSha256" in p for p in problems), problems)
+
+    def test_dates_must_be_iso_with_a_timezone(self):
+        record = ledger.record_for(review())
+        record["dateAccepted"] = "28 November 2026"
+        self.assertTrue(any("ISO 8601" in p for p in ledger.lint(record)))
+
+        record["dateAccepted"] = "2026-11-28T09:00:24"
+        self.assertTrue(any("no timezone" in p for p in ledger.lint(record)))
+
+    def test_a_placeholder_hash_is_not_a_digest(self):
+        # The JSON index this replaced carried "unknown:<recid>" for unhashed files.
+        record = ledger.record_for(review(pdf_sha256="unknown:24497647"))
+        self.assertTrue(any("sha256" in p for p in ledger.lint(record)))
+
+    def test_the_file_name_and_the_identifier_have_to_agree(self):
+        record = ledger.record_for(review())
+        problems = ledger.lint(record, expect_doi="10.5281/zenodo.999")
+        self.assertTrue(any("does not match the file name" in p for p in problems), problems)
+
+    def test_an_unknown_event_is_refused(self):
+        record = ledger.record_for(review())
+        record["event"] = "maybe"
+        self.assertTrue(any("event" in p for p in ledger.lint(record)))
+
+
+class WriteAndVerifyTest(unittest.TestCase):
+    def test_write_also_installs_the_context(self):
+        # A record points at a URL; without a copy in the repo the ledger would be
+        # unreadable the day that URL changed.
+        with tempfile.TemporaryDirectory() as root:
+            ledger.write(root, ledger.record_for(review()))
+            context = json.loads((Path(root) / "ledger-context.jsonld").read_text())
+            self.assertIn("title", context["@context"])
+            self.assertEqual(context["@context"]["title"], "dcterms:title")
+
+    def test_write_refuses_an_invalid_record_and_writes_nothing(self):
+        record = ledger.record_for(review())
+        record["title"] = ""
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(ledger.LedgerError):
+                ledger.write(root, record)
+            self.assertEqual(list((Path(root) / "papers").glob("*.json")), [],
+                             "a rejected record must leave no file behind")
+
+    def test_verify_reads_every_record_back(self):
+        with tempfile.TemporaryDirectory() as root:
+            ledger.write(root, ledger.record_for(review()))
+            ledger.write(root, ledger.record_for(
+                review(doi="10.5281/zenodo.24492518", pdf_sha256="3fe31cb00664a6ae7c24ed7f" + "0" * 40)
+            ))
+            self.assertEqual(ledger.verify(root), [])
+
+            # A file whose name and identifier disagree is what a hand-edited ledger
+            # looks like.
+            bad = Path(root) / "papers" / "10.5281_zenodo.111.json"
+            bad.write_text(json.dumps(ledger.record_for(review())))
+            failures = ledger.verify(root)
+            self.assertEqual(len(failures), 1)
+            self.assertIn("does not match the file name", " ".join(failures[0][1]))
+
+    def test_a_withdrawal_rewrites_the_one_file_for_that_paper(self):
+        with tempfile.TemporaryDirectory() as root:
+            ledger.write(root, ledger.record_for(review()))
+            result = ledger.write(root, ledger.record_for(review(), event="withdrawn", note="mistake"))
+            files = list((Path(root) / "papers").glob("*.json"))
+            self.assertEqual(len(files), 1, "a withdrawal is a new state, not a second file")
+            record = json.loads(Path(result["path"]).read_text())
+            self.assertEqual(record["event"], "withdrawn")
+
+
+class IndexTest(unittest.TestCase):
+    def test_the_index_lists_accepted_papers_and_skips_withdrawn_ones(self):
+        with tempfile.TemporaryDirectory() as root:
+            ledger.write(root, ledger.record_for(review()))
+            ledger.write(root, ledger.record_for(review(doi="10.5281/zenodo.2"), event="withdrawn"))
+            index = ledger.index_document(root)
+            self.assertEqual(len(index["hasPart"]), 1)
+            entry = index["hasPart"][0]
+            self.assertEqual(entry["identifier"], "10.5281/zenodo.24497647")
+            self.assertEqual(entry["isVersionOf"], "https://doi.org/10.5281/zenodo.24466632")
+            # The aggregate is for harvesters: it must not carry the whole record.
+            self.assertNotIn("pdfSha256", entry)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -304,6 +304,29 @@ class Store:
         row = self.db.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
         return dict(row) if row else {}
 
+    def pending_review(self, recid, token="dry-run-token"):
+        """What `review_token` would return, without writing anything.
+
+        A dry run has to compose a message that names a token, and minting one to
+        look at a message would create the very capability the message grants.
+        """
+        version = self.db.execute(
+            "SELECT * FROM versions WHERE recid = ?", (recid,)
+        ).fetchone()
+        if version is None:
+            raise KeyError(f"no deposited version with recid {recid}")
+        existing = self.db.execute(
+            "SELECT * FROM reviews WHERE version_id = ?", (version["id"],)
+        ).fetchone()
+        if existing is not None:
+            return dict(existing)
+        return {
+            "id": None, "token": token, "version_id": version["id"],
+            "paper_id": version["paper_id"], "recid": version["recid"],
+            "doi": version["doi"], "concept_doi": None, "status": "pending",
+            "created_at": None, "decided_at": None, "decision": None, "comment": None,
+        }
+
     def review(self, token):
         row = self.db.execute("SELECT * FROM reviews WHERE token = ?", (token,)).fetchone()
         return dict(row) if row else None

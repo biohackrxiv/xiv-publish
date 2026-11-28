@@ -22,6 +22,7 @@ a command line option.
 
 import argparse
 import http.client
+import datetime
 import json
 import os
 import secrets
@@ -35,7 +36,7 @@ from .paper import (PaperError, abstract_excerpt, contribution_key, read_paper, 
                     zenodo_metadata)
 from .store import Store, candidate_keys, file_sha256, paper_key
 from . import mail as mail_transport
-from . import notices
+from . import ledger, notices
 from .zenodo import PRODUCTION, SANDBOX, Zenodo, ZenodoError
 
 
@@ -416,9 +417,12 @@ def cmd_mail(args):
 def cmd_review_request(args):
     """Mint the editor's link and ask the board to review this deposited version."""
     store = Store(args.store, sandbox=args.sandbox)
-    token = args.token or secrets.token_urlsafe(24)
+    token = args.token or ("dry-run-token" if args.dry_run else secrets.token_urlsafe(24))
     try:
-        review = store.review_token(args.recid, token)
+        # A dry run composes without minting: the token is the capability to decide
+        # the paper, and creating one to look at a mail message would be careless.
+        review = (store.pending_review(args.recid, token) if args.dry_run
+                  else store.review_token(args.recid, token))
     except KeyError as error:
         print(str(error), file=sys.stderr)
         return 2
@@ -457,6 +461,29 @@ def cmd_review_decide(args):
     rather than raised, because the decision itself did happen.
     """
     store = Store(args.store, sandbox=args.sandbox)
+    if args.dry_run:
+        # A dry run that decided the paper would be the opposite of a dry run: the
+        # decision is the state change, so show what would be written and sent and
+        # touch neither the store nor the ledger.
+        review = store.review(args.token)
+        if review is None:
+            print("no such review", file=sys.stderr)
+            return 2
+        if review["status"] != "pending":
+            print(f"this paper was already {review['status']}", file=sys.stderr)
+            return 3
+        data = store.to_json(review)
+        data.update(status="accepted" if args.decision == "accept" else "rejected",
+                    decision=args.decision, comment=args.comment,
+                    decided_at=datetime.datetime.now(datetime.timezone.utc)
+                    .isoformat(timespec="seconds"))
+        subject, body = notices.decision(data, comment=args.comment, base_url=args.base_url)
+        json.dump({"dry_run": True, "would_record": {k: data[k] for k in
+                   ("status", "decision", "decided_at", "comment", "doi")},
+                   "subject": subject, "body": body,
+                   "mail": {"skipped": "dry run"}}, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
     try:
         review = store.decide_review(args.token, args.decision, args.comment)
     except KeyError as error:
@@ -468,9 +495,24 @@ def cmd_review_decide(args):
     data = store.to_json(review)
     subject, body = notices.decision(data, comment=args.comment, base_url=args.base_url)
     result = _send(subject, body, _recipients(args.mail_to), dry_run=args.dry_run)
+    # An acceptance is a public fact, so it goes into the ledger before the mail
+    # says so -- the same order as everywhere else: the record first.
+    ledger_result = None
+    if getattr(args, "ledger", None) and data["status"] == "accepted":
+        try:
+            record = ledger.record_for(data)
+            ledger_result = ledger.write(
+                args.ledger, record,
+                commit_message=None if args.dry_run else
+                f"Accepted {data['doi']}: {data['title']}",
+                push=getattr(args, "push", False) and not args.dry_run,
+            )
+        except ledger.LedgerError as error:
+            ledger_result = {"error": str(error)}
     json.dump(
         {
             "status": data["status"],
+            "ledger": ledger_result,
             "decision": data["decision"],
             "decided_at": data["decided_at"],
             "comment": data["comment"],
@@ -482,6 +524,59 @@ def cmd_review_decide(args):
         indent=2,
     )
     sys.stdout.write("\n")
+    return 0
+
+
+# -- the ledger of accepted papers -----------------------------------------
+
+def cmd_ledger_append(args):
+    """Record an acceptance (or a withdrawal) in the ledger, and commit it."""
+    store = Store(args.store, sandbox=args.sandbox)
+    review = store.review(args.token)
+    if review is None:
+        print("no such review", file=sys.stderr)
+        return 2
+    data = store.to_json(review)
+    if args.event == "accepted" and data["status"] != "accepted":
+        print(f"this review is {data['status']}, so it cannot be recorded as accepted",
+              file=sys.stderr)
+        return 3
+    try:
+        record = ledger.record_for(data, event=args.event, note=args.note,
+                                  context_url=args.context_url)
+        if args.dry_run:
+            json.dump(record, sys.stdout, indent=2)
+            sys.stdout.write("\n")
+            return 0
+        message = (f"Accepted {data['doi']}: {data['title']}"
+                   if args.event == "accepted"
+                   else f"Withdrew {data['doi']}: {data['title']}")
+        result = ledger.write(args.ledger, record,
+                              commit_message=None if args.no_commit else message,
+                              push=args.push)
+    except ledger.LedgerError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    result["record"] = record
+    json.dump(result, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
+def cmd_ledger_verify(args):
+    failures = ledger.verify(args.ledger)
+    json.dump({"ledger": args.ledger, "records": len(list((Path(args.ledger) / "papers").glob("*.json"))),
+               "failures": [{"path": path, "problems": problems} for path, problems in failures]},
+              sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 1 if failures else 0
+
+
+def cmd_ledger_index(args):
+    document = ledger.index_document(args.ledger, context_url=args.context_url)
+    path = Path(args.ledger) / "index.json"
+    path.write_text(json.dumps(document, indent=2) + "\n")
+    print(f"wrote {path} with {len(document['hasPart'])} accepted papers")
     return 0
 
 
@@ -595,8 +690,35 @@ def main(argv=None):
     decide_cmd.add_argument("--to", dest="mail_to", action="append", metavar="ADDR")
     decide_cmd.add_argument("--show-body", action="store_true")
     decide_cmd.add_argument("--dry-run", action="store_true", help="do not send")
+    decide_cmd.add_argument("--ledger", help="where to record an acceptance "
+                                             "(the ledger repository)")
+    decide_cmd.add_argument("--push", action="store_true", help="push the ledger commit")
     decide_cmd.add_argument("--store")
     decide_cmd.set_defaults(func=cmd_review_decide)
+
+    ledger_cmd = commands.add_parser("ledger", help="the ledger of accepted papers")
+    ledger_sub = ledger_cmd.add_subparsers(dest="ledger_command", required=True)
+
+    append_cmd = ledger_sub.add_parser("append", help="record a decision in the ledger")
+    append_cmd.add_argument("token", help="the review token")
+    append_cmd.add_argument("--ledger", required=True, help="the ledger repository")
+    append_cmd.add_argument("--event", default="accepted", choices=("accepted", "withdrawn"))
+    append_cmd.add_argument("--note", help="why it was withdrawn")
+    append_cmd.add_argument("--no-commit", action="store_true", help="write the file, do not commit")
+    append_cmd.add_argument("--push", action="store_true", help="push after committing")
+    append_cmd.add_argument("--context-url", help="the @context address to write into the record")
+    append_cmd.add_argument("--dry-run", action="store_true", help="print the record, write nothing")
+    append_cmd.add_argument("--store")
+    append_cmd.set_defaults(func=cmd_ledger_append)
+
+    verify_cmd = ledger_sub.add_parser("verify", help="read every record back and check it")
+    verify_cmd.add_argument("ledger")
+    verify_cmd.set_defaults(func=cmd_ledger_verify)
+
+    index_cmd = ledger_sub.add_parser("index", help="generate index.json from the records")
+    index_cmd.add_argument("ledger")
+    index_cmd.add_argument("--context-url")
+    index_cmd.set_defaults(func=cmd_ledger_index)
 
     publish = commands.add_parser("publish", help="publish a draft (registers the DOI)")
     publish.add_argument("deposition_id", type=int)
