@@ -23,13 +23,14 @@ a command line option.
 import argparse
 import http.client
 import json
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from .paper import (PaperError, contribution_key, read_paper, source_files,
+from .paper import (PaperError, abstract_excerpt, contribution_key, read_paper, source_files,
                     zenodo_metadata)
 from .store import Store, candidate_keys, file_sha256, paper_key
 from .zenodo import PRODUCTION, SANDBOX, Zenodo, ZenodoError
@@ -175,6 +176,7 @@ def cmd_submit(args):
     submitted_from = args.repo_url or args.source or str(Path(args.paper_dir).parent)
 
     if args.dry_run:
+        empty_history = {"version_count": 0, "first_submitted_at": None, "latest": None}
         json.dump(
             {
                 "action": "version" if known else "create",
@@ -183,6 +185,12 @@ def cmd_submit(args):
                 "submitted_from": submitted_from,
                 "concept_doi": concept_doi,
                 "metadata": metadata,
+                # The preview service asks the board to review a paper, and what
+                # it needs for that is an excerpt of the abstract and whether this
+                # is a resubmission -- both derived here, where the paper was
+                # parsed anyway.
+                "abstract": abstract_excerpt(paper.body),
+                "history": store.history(known["id"]) if known else empty_history,
                 "sources": [str(path) for path in ([] if args.no_source else source_files(paper))],
             },
             sys.stdout,
@@ -217,7 +225,13 @@ def cmd_submit(args):
                     "doi": duplicate["doi"],
                     "concept_doi": concept_doi,
                     "concept_doi_url": f"https://doi.org/{concept_doi}",
+                    # A resubmission of an unchanged PDF is still a resubmission:
+                    # the record already holds this exact file.
                     "submitted_at": duplicate["submitted_at"],
+                    # The hash is what recognised the duplicate, so it belongs in
+                    # the answer: a caller that reports "unchanged" has to be able
+                    # to say which exact PDF that was.
+                    "sha256": sha256,
                 },
                 sys.stdout,
                 indent=2,
@@ -333,6 +347,49 @@ def cmd_publish(args):
     return 0
 
 
+def cmd_review_token(args):
+    """Mint the token an editor receives by mail, or hand back the pending one."""
+    store = Store(args.store, sandbox=args.sandbox)
+    token = args.token or secrets.token_urlsafe(24)
+    try:
+        review = store.review_token(args.recid, token)
+    except KeyError as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    review = store.to_json(review)
+    review["url_path"] = f"/editor/{review['token']}/{review['doi']}"
+    json.dump(review, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
+def cmd_review_show(args):
+    store = Store(args.store, sandbox=args.sandbox)
+    review = store.to_json(store.review(args.token))
+    if review is None:
+        print("no such review", file=sys.stderr)
+        return 2
+    json.dump(review, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
+def cmd_review_decide(args):
+    """Record accept or reject, once, and say what the decision was."""
+    store = Store(args.store, sandbox=args.sandbox)
+    try:
+        review = store.decide_review(args.token, args.decision, args.comment)
+    except KeyError as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 3
+    json.dump(store.to_json(review), sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
 def cmd_delete(args):
     zenodo = _client(args)
     for deposition_id in args.deposition_id:
@@ -398,6 +455,26 @@ def main(argv=None):
     submit.add_argument("--json", action="store_true", help="print the result as JSON")
     submit.add_argument("--dry-run", action="store_true", help="say what would happen")
     submit.set_defaults(func=cmd_submit)
+
+    review_token_cmd = commands.add_parser(
+        "review-token", help="mint the token an editor gets by mail, for a deposited version")
+    review_token_cmd.add_argument("recid", type=int, help="the record id that was deposited")
+    review_token_cmd.add_argument("--token", help="use this token instead of a random one")
+    review_token_cmd.add_argument("--store", help="the submissions database")
+    review_token_cmd.set_defaults(func=cmd_review_token)
+
+    review_show_cmd = commands.add_parser("review-show", help="print a review as JSON")
+    review_show_cmd.add_argument("token")
+    review_show_cmd.add_argument("--store", help="the submissions database")
+    review_show_cmd.set_defaults(func=cmd_review_show)
+
+    review_decide_cmd = commands.add_parser(
+        "review-decide", help="accept or reject a paper (a decision is taken once)")
+    review_decide_cmd.add_argument("token")
+    review_decide_cmd.add_argument("decision", choices=("accept", "reject"))
+    review_decide_cmd.add_argument("--comment", help="the editor's comment")
+    review_decide_cmd.add_argument("--store", help="the submissions database")
+    review_decide_cmd.set_defaults(func=cmd_review_decide)
 
     publish = commands.add_parser("publish", help="publish a draft (registers the DOI)")
     publish.add_argument("deposition_id", type=int)

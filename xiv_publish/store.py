@@ -56,6 +56,25 @@ CREATE TABLE IF NOT EXISTS versions (
 );
 
 CREATE INDEX IF NOT EXISTS versions_by_paper ON versions(paper_id, id);
+
+-- One row per review request.  The token is what an editor receives by mail, so
+-- it lives here and nowhere else: the mail is the only copy, and a token that
+-- named nothing in a database would be a link that cannot be honoured.
+CREATE TABLE IF NOT EXISTS reviews (
+    id           INTEGER PRIMARY KEY,
+    token        TEXT    NOT NULL UNIQUE,
+    version_id   INTEGER NOT NULL REFERENCES versions(id),
+    paper_id     INTEGER NOT NULL REFERENCES papers(id),
+    recid        INTEGER NOT NULL,
+    doi          TEXT    NOT NULL,
+    concept_doi  TEXT,
+    status       TEXT    NOT NULL DEFAULT 'pending',
+    created_at   TEXT    NOT NULL,
+    decided_at   TEXT,
+    decision     TEXT,
+    comment      TEXT,
+    UNIQUE (version_id)
+);
 """
 
 
@@ -207,11 +226,123 @@ class Store:
         ).fetchone()
         return dict(row) if row else None
 
+    def history(self, paper_id):
+        """What this paper has already been, in the terms a reviewer asks about.
+
+        A resubmission is a fact about the store, not about the deposit that just
+        happened: the caller needs to know how many versions existed *before* this
+        one, when the paper was first deposited, and which DOI the previous PDF
+        carries.
+        """
+        versions = self.versions(paper_id)
+        latest = versions[-1] if versions else None
+        return {
+            "version_count": len(versions),
+            "first_submitted_at": versions[0]["submitted_at"] if versions else None,
+            "latest": (
+                {
+                    "recid": latest["recid"],
+                    "doi": latest["doi"],
+                    "submitted_at": latest["submitted_at"],
+                    "pdf_sha256": latest["pdf_sha256"],
+                }
+                if latest
+                else None
+            ),
+        }
+
     def version_count(self, paper_id):
         row = self.db.execute(
             "SELECT count(*) AS n FROM versions WHERE paper_id = ?", (paper_id,)
         ).fetchone()
         return row["n"]
+
+    # -- reviews ------------------------------------------------------------
+
+    def review_token(self, recid, token):
+        """Create the review for a deposited version, or return the pending one.
+
+        Re-asking must not mint a second token: the editorial board's mail is the
+        only holder of the first, and two links to the same paper would let two
+        editors decide it twice.  A decided review is returned as it is, so the
+        caller can say so rather than pretending it started a new round.
+        """
+        version = self.db.execute(
+            "SELECT * FROM versions WHERE recid = ?", (recid,)
+        ).fetchone()
+        if version is None:
+            raise KeyError(f"no deposited version with recid {recid}")
+        existing = self.db.execute(
+            "SELECT * FROM reviews WHERE version_id = ?", (version["id"],)
+        ).fetchone()
+        if existing is not None:
+            return dict(existing)
+        self.db.execute(
+            "INSERT INTO reviews (token, version_id, paper_id, recid, doi,"
+            " concept_doi, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+            (token, version["id"], version["paper_id"], version["recid"],
+             version["doi"], self.paper_by_id(version["paper_id"]).get("concept_doi"),
+             now()),
+        )
+        self.db.commit()
+        row = self.db.execute("SELECT * FROM reviews WHERE token = ?", (token,)).fetchone()
+        return dict(row)
+
+    def paper_by_id(self, paper_id):
+        row = self.db.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
+        return dict(row) if row else {}
+
+    def review(self, token):
+        row = self.db.execute("SELECT * FROM reviews WHERE token = ?", (token,)).fetchone()
+        return dict(row) if row else None
+
+    def review_for_doi(self, doi):
+        row = self.db.execute("SELECT * FROM reviews WHERE doi = ?", (doi,)).fetchone()
+        return dict(row) if row else None
+
+    def decide_review(self, token, decision, comment=None):
+        """Record the editorial decision.  A decision is taken once.
+
+        The guard is in the UPDATE rather than in the caller: two editors opening
+        the same link at the same time would otherwise both write, and the second
+        would silently overwrite the first editor's name and comment.
+        """
+        if decision not in ("accept", "reject"):
+            raise ValueError("decision must be 'accept' or 'reject'")
+        status = "accepted" if decision == "accept" else "rejected"
+        cursor = self.db.execute(
+            "UPDATE reviews SET status = ?, decision = ?, comment = ?, decided_at = ?"
+            " WHERE token = ? AND status = 'pending'",
+            (status, decision, comment, now(), token),
+        )
+        self.db.commit()
+        if cursor.rowcount == 0:
+            current = self.review(token)
+            if current is None:
+                raise KeyError(f"no review with that token")
+            raise ValueError(f"this paper was already {current['status']}")
+        return self.review(token)
+
+    def to_json(self, review):
+        """A review as the service and a mail both need it: no raw ids."""
+        if review is None:
+            return None
+        paper = self.paper_by_id(review["paper_id"])
+        out = dict(review)
+        out["title"] = paper.get("title")
+        out["submitted_url"] = paper.get("submitted_url")
+        out["git_url"] = paper.get("git_url")
+        out["record"] = f"https://zenodo.org/records/{review['recid']}"
+        out["record_pdf"] = f"https://zenodo.org/records/{review['recid']}/files/paper.pdf"
+        out["doi_url"] = f"https://doi.org/{review['doi']}"
+        version = self.db.execute(
+            "SELECT submitted_at, pdf_sha256 FROM versions WHERE id = ?",
+            (review["version_id"],),
+        ).fetchone()
+        if version:
+            out["submitted_at"] = version["submitted_at"]
+            out["pdf_sha256"] = version["pdf_sha256"]
+        return out
 
     # -- writing -----------------------------------------------------------
 

@@ -14,6 +14,7 @@ record's metadata is what the DOI points at.
 import datetime
 import html
 import re
+import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -129,6 +130,36 @@ def abstract(body, paragraphs=2):
     if not chosen:
         chosen = prose(blocks)
     return "\n\n".join(chosen).strip()
+
+
+# Markdown that would be noise in a mail message: image and link syntax keep
+# their text, emphasis and code fences lose their markers.
+_MARKDOWN_LINK = re.compile(r"!?\[([^\]]*)\]\(([^)]+)\)")
+_MARKDOWN_EMPHASIS = re.compile(r"[*_`]{1,3}([^*_`]+)[*_`]{1,3}")
+
+
+def plain_markdown(text):
+    """Markdown reduced to the words a reader would see."""
+    text = _MARKDOWN_LINK.sub(lambda m: m.group(1), str(text))
+    text = _MARKDOWN_EMPHASIS.sub(r"\1", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def abstract_excerpt(body, lines=10, width=74):
+    """The opening of the abstract, wrapped, for a mail message.
+
+    Ten wrapped lines rather than ten source lines: papers write a paragraph as
+    one long line, so counting source lines would either give the whole abstract
+    or nothing.  ``lines`` is what was wrapped in total, so a caller can say that
+    the excerpt stops short rather than pretending it is the abstract.
+    """
+    text = plain_markdown(abstract(body) or "")
+    wrapped = textwrap.wrap(text, width=width) if text else []
+    return {
+        "excerpt": "\n".join(wrapped[:lines]),
+        "lines": len(wrapped),
+        "truncated": len(wrapped) > lines,
+    }
 
 
 def as_html(text):
