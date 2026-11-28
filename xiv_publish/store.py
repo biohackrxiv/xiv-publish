@@ -73,6 +73,20 @@ CREATE INDEX IF NOT EXISTS versions_by_paper ON versions(paper_id, id);
 -- "one live version per PDF", not "one version per PDF, ever": a PDF whose record
 -- was deleted on Zenodo can be deposited again, and must be, so the constraint has
 -- to skip the retired rows.  A table-level UNIQUE cannot say that, so it lives here.
+-- A review can be decided again -- a rejection is not a tombstone, and the board may
+-- change its mind after a revision or without one.  So the decisions are their own
+-- rows: the reviews row holds the current state, and this holds how it got there.
+CREATE TABLE IF NOT EXISTS decisions (
+    id         INTEGER PRIMARY KEY,
+    review_id  INTEGER NOT NULL REFERENCES reviews(id),
+    decision   TEXT    NOT NULL,
+    status     TEXT    NOT NULL,
+    comment    TEXT,
+    decided_at TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS decisions_by_review ON decisions(review_id, id);
+
 CREATE UNIQUE INDEX IF NOT EXISTS versions_live_pdf
     ON versions(paper_id, pdf_sha256) WHERE retired_at IS NULL;
 
@@ -95,6 +109,14 @@ CREATE TABLE IF NOT EXISTS reviews (
     UNIQUE (version_id)
 );
 """
+
+
+# How long a decision may be changed before it is simply what happened.  A rejection
+# is not a tombstone -- a board that looked again may accept -- but an acceptance or
+# a rejection is also a fact the authors have acted on, so changing it needs to be
+# recent, and after this long a revision has to be a new version, which is what the
+# ledger and the version numbering are built for.
+REDECIDE_DAYS = int(os.environ.get("BHXIV_REDECIDE_DAYS", "7"))
 
 
 def now():
@@ -161,6 +183,7 @@ class Store:
         self.db.executescript(SCHEMA)
         self._add_missing_columns()
         self._relax_pdf_uniqueness()
+        self._backfill_decisions()
         self._import_json_index()
 
     def _add_missing_columns(self):
@@ -180,6 +203,25 @@ class Store:
             if column not in present:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
         self.db.commit()
+
+    def _backfill_decisions(self):
+        """Give decisions taken before this table existed their history row.
+
+        Without it, the first change of a decision made last week would look like the
+        first decision ever taken, and the mail would not say what changed.
+        """
+        rows = self.db.execute(
+            "SELECT r.id, r.decision, r.status, r.comment, r.decided_at FROM reviews r"
+            " WHERE r.decided_at IS NOT NULL AND NOT EXISTS"
+            " (SELECT 1 FROM decisions d WHERE d.review_id = r.id)").fetchall()
+        for row in rows:
+            self.db.execute(
+                "INSERT INTO decisions (review_id, decision, status, comment, decided_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (row["id"], row["decision"] or ("accept" if row["status"] == "accepted" else "reject"),
+                 row["status"], row["comment"], row["decided_at"]))
+        if rows:
+            self.db.commit()
 
     def _relax_pdf_uniqueness(self):
         """Replace the table-level UNIQUE(paper_id, pdf_sha256) with a partial index.
@@ -434,28 +476,78 @@ class Store:
         row = self.db.execute("SELECT * FROM reviews WHERE doi = ?", (doi,)).fetchone()
         return dict(row) if row else None
 
-    def decide_review(self, token, decision, comment=None):
-        """Record the editorial decision.  A decision is taken once.
+    def decide_review(self, token, decision, comment=None, *, replace=False):
+        """Record an editorial decision, or replace the current one.
 
-        The guard is in the UPDATE rather than in the caller: two editors opening
-        the same link at the same time would otherwise both write, and the second
-        would silently overwrite the first editor's name and comment.
+        The first decision is granted by the UPDATE ... WHERE status = 'pending', so
+        two editors opening the same link at the same time cannot both write.  A later
+        one needs `replace`, because changing a verdict is a different act from taking
+        one: it is allowed -- a rejection is not permanent, and the board may accept
+        after a revision or, having looked again, without one -- but it has to be
+        asked for, and the earlier decision stays in `decisions` and in the mails.
         """
         if decision not in ("accept", "reject"):
             raise ValueError("decision must be 'accept' or 'reject'")
         status = "accepted" if decision == "accept" else "rejected"
+        current = self.review(token)
+        if current is None:
+            raise KeyError("no review with that token")
+        if current["status"] != "pending" and not replace:
+            raise ValueError(f"this paper was already {current['status']}")
+        if current["status"] != "pending":
+            age = self.decision_age(current)
+            if age is not None and age > datetime.timedelta(days=REDECIDE_DAYS):
+                raise ValueError(
+                    f"this decision is {age.days} days old, and a decision can only be "
+                    f"changed within {REDECIDE_DAYS} days; a revised paper has to be "
+                    "submitted as a new version, which is reviewed on its own")
+        stamp = now()
         cursor = self.db.execute(
             "UPDATE reviews SET status = ?, decision = ?, comment = ?, decided_at = ?"
-            " WHERE token = ? AND status = 'pending'",
-            (status, decision, comment, now(), token),
+            " WHERE token = ? AND (status = 'pending' OR ?)",
+            (status, decision, comment, stamp, token, int(bool(replace))),
+        )
+        if cursor.rowcount == 0:
+            raise ValueError(f"this paper was already {current['status']}")
+        self.db.execute(
+            "INSERT INTO decisions (review_id, decision, status, comment, decided_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (current["id"], decision, status, comment, stamp),
         )
         self.db.commit()
-        if cursor.rowcount == 0:
-            current = self.review(token)
-            if current is None:
-                raise KeyError(f"no review with that token")
-            raise ValueError(f"this paper was already {current['status']}")
         return self.review(token)
+
+    def decision_age(self, review):
+        """How long ago this review was decided, or None if it is still open."""
+        if not review.get("decided_at"):
+            return None
+        try:
+            decided = datetime.datetime.fromisoformat(
+                str(review["decided_at"]).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if decided.tzinfo is None:
+            decided = decided.replace(tzinfo=datetime.timezone.utc)
+        return datetime.datetime.now(datetime.timezone.utc) - decided
+
+    def can_redecide(self, review):
+        """Whether the decision may still be changed, and why not if it may not."""
+        if review["status"] == "pending":
+            return False, "the review is still open"
+        age = self.decision_age(review)
+        if age is None:
+            return True, None
+        if age > datetime.timedelta(days=REDECIDE_DAYS):
+            return False, (f"decided {age.days} days ago; a decision can be changed "
+                           f"within {REDECIDE_DAYS} days, after which a revised paper "
+                           "has to be a new version")
+        return True, None
+
+    def decisions_for(self, review_id):
+        rows = self.db.execute(
+            "SELECT decision, status, comment, decided_at FROM decisions"
+            " WHERE review_id = ? ORDER BY id", (review_id,)).fetchall()
+        return [dict(row) for row in rows]
 
     def to_json(self, review):
         """A review as the service and a mail both need it: no raw ids."""
@@ -485,6 +577,14 @@ class Store:
             # Which version this is, counted from one, and what came before: the
             # wording "resubmission, version 4" is arithmetic on the store, not a
             # claim from whoever submitted.
+            out["redecide_days"] = REDECIDE_DAYS
+            may, why_not = self.can_redecide(review)
+            out["can_redecide"] = may
+            out["redecide_reason"] = why_not
+            # Everything except the current decision: the last row is what the review
+            # now says.  Comparing timestamps instead was a trap -- two decisions in the
+            # same second looked like one.
+            out["previous_decisions"] = self.decisions_for(review["id"])[:-1]
             out["version_number"] = self.version_number(review["version_id"])
             out["version_count"] = history["version_count"]
             out["first_submitted_at"] = history["first_submitted_at"]

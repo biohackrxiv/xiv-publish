@@ -512,7 +512,8 @@ def cmd_review_decide(args):
         sys.stdout.write("\n")
         return 0
     try:
-        review = store.decide_review(args.token, args.decision, args.comment)
+        review = store.decide_review(args.token, args.decision, args.comment,
+                                     replace=getattr(args, "replace", False))
     except KeyError as error:
         print(str(error), file=sys.stderr)
         return 2
@@ -520,13 +521,23 @@ def cmd_review_decide(args):
         print(str(error), file=sys.stderr)
         return 3
     data = store.to_json(review)
+    previous = [d for d in data.get("previous_decisions") or [] if d["status"] != data["status"]]
+    if previous:
+        data["changed_from"] = previous[-1]
     # An acceptance is a public fact, so the ledger is written BEFORE the mail that
     # announces it -- and the mail carries the record, because the people who have
     # to answer questions about this paper later should not have to go looking for
     # it.  A ledger that cannot be written is said so in the message rather than
     # failing the decision: the store already has it.
     ledger_result = None
-    if getattr(args, "ledger", None) and data["status"] == "accepted":
+    if getattr(args, "ledger", None) and data["status"] == "rejected" and previous:
+        # An acceptance that has just been replaced by a rejection cannot stay in the
+        # ledger: the entry is withdrawn, keeping the date it was accepted.
+        ledger_result = _withdraw_from_ledger(
+            store, data, args.ledger,
+            f"the decision was changed to rejected on {data['decided_at']}",
+            push=getattr(args, "push", False))
+    elif getattr(args, "ledger", None) and data["status"] == "accepted":
         try:
             record = ledger.record_for(data)
             ledger_result = ledger.write(
@@ -898,6 +909,8 @@ def main(argv=None):
     decide_cmd.add_argument("--to", dest="mail_to", action="append", metavar="ADDR")
     decide_cmd.add_argument("--show-body", action="store_true")
     decide_cmd.add_argument("--dry-run", action="store_true", help="do not send")
+    decide_cmd.add_argument("--replace", action="store_true",
+                            help="change an earlier decision, within the window")
     decide_cmd.add_argument("--ledger", help="where to record an acceptance "
                                              "(the ledger repository)")
     decide_cmd.add_argument("--push", action="store_true", help="push the ledger commit")

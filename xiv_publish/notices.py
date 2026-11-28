@@ -146,14 +146,24 @@ def ledger_section(ledger):
 
 
 def decision(review, *, comment=None, base_url="", decided_at=None, ledger=None):
-    """The message that says what the board decided."""
+    """The message that says what the board decided.
+
+    When it says something different from last time, it says that too: a reader who
+    saw the earlier mail must be able to tell that this is a change of mind and not a
+    second, contradictory paper.
+    """
     verb = "ACCEPTED" if review.get("status") == "accepted" else "REJECTED"
-    subject = f"[BioHackrXiv] {verb}: {review.get('title') or review.get('doi')} ({review.get('doi')})"
+    changed = review.get("changed_from") or {}
+    was = (changed.get("status") or "").upper()
+    subject = (f"[BioHackrXiv] {verb} (was {was}): {review.get('title') or review.get('doi')} "
+               f"({review.get('doi')})" if was else
+               f"[BioHackrXiv] {verb}: {review.get('title') or review.get('doi')} ({review.get('doi')})")
     editor_url = ""
     if base_url:
         editor_url = base_url.rstrip("/") + f"/editor/{review['token']}/{review['doi']}"
     rows = identifiers(review) + [
-        f"  {'Decision:':<12} {verb}",
+        f"  {'Decision:':<12} {verb}"
+        + (f" (changed from {was} on {changed.get('decided_at')})" if was else ""),
         f"  {'Decided:':<12} "
         + (review.get("decided_at") or decided_at or
            datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")),
@@ -163,7 +173,9 @@ def decision(review, *, comment=None, base_url="", decided_at=None, ledger=None)
     ] or ["  (none)"]
     body = "\n".join(
         [
-            f"The editorial decision on a deposited paper is {verb.lower()}.",
+            (f"The editorial decision on this paper has changed: it was {was.lower()}, "
+             f"it is now {verb.lower()}." if was else
+             f"The editorial decision on a deposited paper is {verb.lower()}."),
             "",
             *rows,
             "",
