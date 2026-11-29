@@ -180,6 +180,18 @@ $ xiv-publish delete DEPOSITION_ID …                     # drafts only
 $ xiv-publish --sandbox submit PAPER_DIR                 # sandbox.zenodo.org
 ```
 
+And the review half, which the service calls:
+
+```
+$ xiv-publish review-request RECID --base-url URL        # mint the editor's link, mail it
+$ xiv-publish review-decide TOKEN accept --comment "…"   # record it, mail the decision
+$ xiv-publish review-decide TOKEN accept --replace …     # change an earlier verdict (7 days)
+$ xiv-publish ledger append TOKEN --ledger REPO --push   # (re)write the ledger record
+$ xiv-publish audit [--record-sha256]                    # does the record say what we think?
+$ xiv-publish reconcile --ledger REPO --push             # retire records Zenodo has deleted
+$ xiv-publish adopt RECID --repo-url URL                 # repair a deposit the store missed
+```
+
 ### What a deposit contains
 
 `paper.pdf` at the top level and everything else under `~contrib/`:

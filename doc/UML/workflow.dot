@@ -50,7 +50,8 @@ digraph bhxiv {
     decide   [label="record the decision\nonce, changeable for 7 days", shape=parallelogram, fillcolor="#fff8e1"];
     notify   [label="decision mail\nto board and submitter", fillcolor="#e8f4fd"];
     record   [label="write papers/<doi>.jsonld\nand commit", fillcolor="#e8f4fd"];
-    reconcile[label="reconcile: ask Zenodo\nwhether each record still\nexists, retire the ghosts", fillcolor="#fdecea"];
+    audit    [label="audit: for each version —\nrecord exists? bytes match\nthe digest? the PDF prints\nthe concept DOI?", fillcolor="#fdecea"];
+    reconcile[label="reconcile: retire the ghosts\nand withdraw them from the ledger", fillcolor="#fdecea"];
 
     /* ----------------------------------------------------------------- world */
     zenodo [label="Zenodo\ntruth about the paper\n(title · authors · abstract · files)", shape=cylinder, fillcolor="#fdf2e9"];
@@ -87,7 +88,9 @@ digraph bhxiv {
     oai     -> epmc    [penwidth=2];
 
     /* --------------------------------------------------------------- the repairs */
-    reconcile -> zenodo [style=dashed, dir=back, label="  HTTP 410?"];
+    audit     -> zenodo [style=dashed, dir=back, label="  the record, its PDF"];
+    audit     -> store  [style=dashed, label="  sha256 measured,\n  never trusted"];
+    audit     -> reconcile [style=dashed, label="  HTTP 410, or a\n  digest that differs"];
     reconcile -> store  [style=dashed, label="  retired: no duplicate check,\n  no new version built on it"];
     reconcile -> ledger [style=dashed, label="  withdrawn record,\n  keeping dateAccepted"];
     decide    -> record [style=dashed, label="  reject after an\n  acceptance: withdraw"];
