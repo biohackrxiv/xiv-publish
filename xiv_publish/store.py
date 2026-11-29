@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 from pathlib import Path
 
 SCHEMA = """
@@ -177,6 +178,12 @@ class Store:
         if path is None:
             path = self.default_path(sandbox=sandbox)
         self.path = Path(path)
+        # Creating a database from nothing is indistinguishable from using one, and
+        # after a loss that difference is the whole story: every paper becomes new, the
+        # duplicate gate is empty, and every editor link is a 404.  Say it out loud.
+        if not self.path.exists():
+            print(f"note: creating a new submissions database at {self.path} "
+                  "(nothing is known about earlier deposits)", file=sys.stderr)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(self.path), timeout=30)
         self.db.row_factory = sqlite3.Row

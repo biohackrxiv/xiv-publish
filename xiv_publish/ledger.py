@@ -48,6 +48,7 @@ CONTEXT = {
         "publisher": "dcterms:publisher",
         "type": {"@id": "dcterms:type", "@type": "@vocab"},
         "description": "dcterms:description",
+        "source": {"@id": "dcterms:source", "@type": "@id"},
         "dateAccepted": {"@id": "dcterms:dateAccepted", "@type": "xsd:dateTime"},
         "dateWithdrawn": {"@id": "bhxiv:dateWithdrawn", "@type": "xsd:dateTime"},
 
@@ -150,6 +151,12 @@ def record_for(review, *, event="accepted", note=None, accepted_at=None,
         "dateAccepted": accepted_at or review.get("decided_at") or review.get("accepted_at"),
         "pdfSha256": review.get("pdf_sha256"),
     }
+    # Where the paper was built from.  Public anyway -- it is the repository the
+    # submission named -- and it is the one piece of the store's paper identity that
+    # would otherwise exist nowhere but in the database.
+    origin = review.get("submitted_url") or review.get("git_url")
+    if origin:
+        record["source"] = origin
     concept = review.get("concept_doi")
     if concept:
         record["isVersionOf"] = f"https://doi.org/{concept}"
@@ -241,9 +248,13 @@ def write(root, record, *, commit_message=None, push=False):
         raise LedgerError("refusing to write an invalid record: " + "; ".join(problems))
 
     (root / "papers").mkdir(parents=True, exist_ok=True)
+    # The copy in the repository is the authority until the context URL answers, so it
+    # has to keep up with the vocabulary: a term added here and not there makes the
+    # record fail its own check against the repository's copy.
     context_file = root / "ledger-context.jsonld"
-    if not context_file.exists():
-        context_file.write_text(json.dumps(context_document(), indent=2) + "\n")
+    fresh = json.dumps(context_document(), indent=2) + "\n"
+    if not context_file.exists() or context_file.read_text() != fresh:
+        context_file.write_text(fresh)
 
     path = path_for(record["identifier"], root)
     path.write_text(json.dumps(record, indent=2) + "\n")

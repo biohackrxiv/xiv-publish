@@ -36,6 +36,17 @@ class RecordTest(unittest.TestCase):
         self.assertEqual(record["publisher"], "BioHackrXiv")
         self.assertEqual(record["dateAccepted"], "2026-11-28T09:00:24+00:00")
 
+    def test_the_record_names_the_repository_it_was_built_from(self):
+        # The only piece of the store's paper identity that would otherwise be lost
+        # with the database: the URL the submission named.
+        record = ledger.record_for(review(submitted_url="https://github.com/x/y"))
+        self.assertEqual(record["source"], "https://github.com/x/y")
+        self.assertEqual(ledger.lint(record), [])
+
+    def test_the_header_url_is_used_when_no_url_was_submitted(self):
+        record = ledger.record_for(review(git_url="https://github.com/x/from-header"))
+        self.assertEqual(record["source"], "https://github.com/x/from-header")
+
     def test_descriptive_metadata_is_not_copied(self):
         # Zenodo is the source of truth for these; a copy here would go stale.
         record = ledger.record_for(review())
@@ -117,6 +128,18 @@ class WriteAndVerifyTest(unittest.TestCase):
             context = json.loads((Path(root) / "ledger-context.jsonld").read_text())
             self.assertIn("title", context["@context"])
             self.assertEqual(context["@context"]["title"], "dcterms:title")
+
+    def test_write_refreshes_a_context_that_has_fallen_behind(self):
+        # A term added to the tool and not to the repository's copy makes the record
+        # fail its own check against that copy -- which is what happened when source
+        # was added.
+        with tempfile.TemporaryDirectory() as root:
+            ledger.write(root, ledger.record_for(review()))
+            stale = Path(root) / "ledger-context.jsonld"
+            stale.write_text(json.dumps({"@context": {"title": "dcterms:title"}}))
+            self.assertTrue(ledger.verify(root), "the stale copy should fail the check")
+            ledger.write(root, ledger.record_for(review()))
+            self.assertEqual(ledger.verify(root), [], "writing refreshes it")
 
     def test_write_refuses_an_invalid_record_and_writes_nothing(self):
         record = ledger.record_for(review())
