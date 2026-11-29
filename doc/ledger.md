@@ -64,6 +64,7 @@ every filesystem.
 | `description` | `dcterms:description` | the note explaining a withdrawal |
 | `pdfSha256` | `bhxiv:pdfSha256` | binds the acceptance to exact bytes |
 | `isVersionOf` | `dcterms:isVersionOf` | the concept DOI: which paper this is a version of |
+| `source` | `dcterms:source` | the repository the paper was built from — the one piece of the store's paper identity that would otherwise live nowhere else |
 
 Four terms are ours (`ledgerEvent`, `Accepted`, `Withdrawn`, `pdfSha256`, plus
 `dateWithdrawn`); the rest are Dublin Core Terms or schema.org. There is no DC
