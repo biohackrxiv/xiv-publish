@@ -39,7 +39,7 @@ from .paper import (PaperError, abstract_excerpt, contribution_key, read_paper, 
                     zenodo_metadata)
 from .store import Store, candidate_keys, file_sha256, paper_key
 from . import mail as mail_transport
-from . import ledger, notices
+from . import audit, ledger, notices
 from .zenodo import PRODUCTION, SANDBOX, Zenodo, ZenodoError, record_status
 
 
@@ -661,6 +661,38 @@ class _StorePaper:
                        "authors": [{"name": c.get("name", "")} for c in creators]}
 
 
+def cmd_audit(args):
+    """Check every version against Zenodo and against the PDF's own text."""
+    store = Store(args.store, sandbox=args.sandbox)
+    if args.recid:
+        rows = [row for row in store.all_versions() if row["recid"] == args.recid]
+        if not rows:
+            print(f"no version with recid {args.recid}", file=sys.stderr)
+            return 2
+    else:
+        rows = [row for row in store.all_versions()
+                if not row["retired_at"] or args.include_retired]
+    findings = []
+    for version in rows:
+        paper = store.paper_by_id(version["paper_id"])
+        finding = audit.audit_version(
+            version, concept_doi=paper.get("concept_doi"), sandbox=args.sandbox)
+        # Rows imported from the JSON index never had a digest.  The audit has just
+        # measured the one the record serves, so record it if asked: it is how the
+        # duplicate gate learns about versions deposited before it existed.
+        if args.record_sha256 and finding.get("sha256") and finding["result"] in (audit.OK,):
+            if not audit.SHA256_RE.match(version.get("pdf_sha256") or ""):
+                store.record_sha256(version["id"], finding["sha256"])
+                finding["recorded_sha256"] = finding["sha256"]
+        findings.append(finding)
+    problems = [f for f in findings if f["result"] != audit.OK]
+    json.dump({"checked": len(findings), "ok": len(findings) - len(problems),
+               "problems": len(problems), "findings": findings},
+              sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 1 if problems else 0
+
+
 # -- records that stop existing --------------------------------------------
 
 def _withdraw_from_ledger(store, data, ledger_path, reason, push=False):
@@ -957,6 +989,18 @@ def main(argv=None):
     reconcile_cmd.add_argument("--push", action="store_true")
     reconcile_cmd.add_argument("--store")
     reconcile_cmd.set_defaults(func=cmd_reconcile)
+
+    audit_cmd = commands.add_parser(
+        "audit", help="check each version: record exists, bytes match, the PDF prints "
+                      "the DOI we recorded")
+    audit_cmd.add_argument("--recid", type=int, help="only this record")
+    audit_cmd.add_argument("--include-retired", action="store_true",
+                           help="also the versions known to be gone")
+    audit_cmd.add_argument("--record-sha256", action="store_true",
+                           help="record the digest each record actually serves, for "
+                                "versions that were imported without one")
+    audit_cmd.add_argument("--store")
+    audit_cmd.set_defaults(func=cmd_audit)
 
     adopt_cmd = commands.add_parser(
         "adopt", help="record a deposit that is on Zenodo but not in the store")

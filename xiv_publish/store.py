@@ -412,6 +412,17 @@ class Store:
         return dict(self.db.execute(
             "SELECT * FROM versions WHERE recid = ?", (recid,)).fetchone())
 
+    def record_sha256(self, version_id, sha256):
+        """Fill in a digest that was never recorded, measured from the record itself.
+
+        Only for rows imported from the JSON index, which carry "unknown:<recid>":
+        a version deposited since has had its digest from the start.
+        """
+        self.db.execute("UPDATE versions SET pdf_sha256 = ? WHERE id = ?", (sha256, version_id))
+        self.db.commit()
+        row = self.db.execute("SELECT * FROM versions WHERE id = ?", (version_id,)).fetchone()
+        return dict(row) if row else None
+
     def all_versions(self):
         """Every version, retired ones included: what `reconcile` walks."""
         rows = self.db.execute("SELECT * FROM versions ORDER BY id").fetchall()
