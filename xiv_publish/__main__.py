@@ -39,7 +39,7 @@ from .paper import (PaperError, abstract_excerpt, contribution_key, read_paper, 
                     zenodo_metadata)
 from .store import Store, candidate_keys, file_sha256, paper_key
 from . import mail as mail_transport
-from . import audit, ledger, notices
+from . import audit, ledger, meetings, notices
 from .zenodo import PRODUCTION, SANDBOX, Zenodo, ZenodoError, record_status
 
 
@@ -445,6 +445,21 @@ def cmd_mail(args):
     return 1 if "error" in result else 0
 
 
+def cmd_meetings(args):
+    """The BioHackathon list: cached from bhxiv-index, refreshed weekly.
+
+    `--selectable` is what a submission form offers (this year and the two before it);
+    `--all` is the whole list, which is what the index cares about.
+    """
+    store = Store(args.store, sandbox=args.sandbox)
+    result = meetings.refresh(store, force=args.refresh,
+                              source=args.source or meetings.SOURCE)
+    rows = store.meetings() if args.all else meetings.selectable(store)
+    json.dump({"cache": result, "meetings": rows}, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0 if result.get("count") else 1
+
+
 def cmd_review_request(args):
     """Mint the editor's link and ask the board to review this deposited version."""
     store = Store(args.store, sandbox=args.sandbox)
@@ -457,6 +472,18 @@ def cmd_review_request(args):
     except KeyError as error:
         print(str(error), file=sys.stderr)
         return 2
+    if args.submitter or args.meeting:
+        # The meeting must be one the list actually holds; a free-text meeting would be
+        # a typo nobody could match later.
+        if args.meeting:
+            meetings.refresh(store)                  # weekly, so this is usually free
+            if store.meeting(args.meeting) is None:
+                print(f"unknown meeting {args.meeting!r}: run `xiv-publish meetings` "
+                      "for the list", file=sys.stderr)
+                return 2
+        review = store.set_review_contact(review["token"],
+                                          submitter_email=args.submitter,
+                                          meeting=args.meeting)
     data = store.to_json(review)
     data["deposit_action"] = args.deposit_action
     url_path = f"/editor/{data['token']}/{data['doi']}"
@@ -466,6 +493,13 @@ def cmd_review_request(args):
         os.environ.get("EDITOR_EMAIL", "pat@thebird.nl")
     ]
     result = _send(subject, body, recipients, dry_run=args.dry_run)
+    # The submitter hears that the paper is in review.  Separate message, separate
+    # audience: the board's mail is a request, this is a receipt.
+    receipt = None
+    if data.get("submitter_email"):
+        received_subject, received_body, to = notices.submission_received(
+            data, args.base_url)
+        receipt = _send(received_subject, received_body, [to], dry_run=args.dry_run)
     json.dump(
         {
             "token": data["token"],
@@ -476,6 +510,7 @@ def cmd_review_request(args):
             "subject": subject,
             "body": body if args.show_body else None,
             "mail": result,
+            "receipt": receipt,
         },
         sys.stdout,
         indent=2,
@@ -1064,6 +1099,11 @@ def main(argv=None):
     request_cmd.add_argument("--deposit-action", choices=("create", "version", "unchanged"),
                              help="what the submission did; 'unchanged' says the PDF was "
                                   "already deposited, which changes the wording")
+    request_cmd.add_argument("--submitter", metavar="ADDR",
+                             help="the submitter's address: it goes into the board's "
+                                  "mail and gets a receipt, and is stored nowhere else")
+    request_cmd.add_argument("--meeting", metavar="TAG",
+                             help="the BioHackathon this paper belongs to")
     request_cmd.add_argument("--to", dest="mail_to", action="append", metavar="ADDR")
     request_cmd.add_argument("--show-body", action="store_true", help="include the message text")
     request_cmd.add_argument("--dry-run", action="store_true", help="do not send")
@@ -1140,6 +1180,17 @@ def main(argv=None):
     reconcile_cmd.add_argument("--push", action="store_true")
     reconcile_cmd.add_argument("--store")
     reconcile_cmd.set_defaults(func=cmd_reconcile)
+
+    meetings_cmd = commands.add_parser(
+        "meetings", help="the BioHackathon list, cached from bhxiv-index")
+    meetings_cmd.add_argument("--selectable", action="store_true",
+                              help="only those a new submission may choose (the default)")
+    meetings_cmd.add_argument("--all", action="store_true", help="the whole list")
+    meetings_cmd.add_argument("--refresh", action="store_true",
+                              help="refresh even if the cache is young")
+    meetings_cmd.add_argument("--source", help="fetch the list from here instead")
+    meetings_cmd.add_argument("--store")
+    meetings_cmd.set_defaults(func=cmd_meetings)
 
     retag_cmd = commands.add_parser(
         "retag", help="add the meeting to the keywords of deposits made without it")

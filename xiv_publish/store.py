@@ -91,6 +91,19 @@ CREATE INDEX IF NOT EXISTS decisions_by_review ON decisions(review_id, id);
 CREATE UNIQUE INDEX IF NOT EXISTS versions_live_pdf
     ON versions(paper_id, pdf_sha256) WHERE retired_at IS NULL;
 
+-- The list of BioHackathons a paper can be submitted to, cached from bhxiv-index's
+-- _data/meetings.yml (the truth list lives there).  `org_date' is the date of the
+-- meeting and `updated_at' when this row was last fetched: the source gives a year
+-- only, so org_date is that year's first of January and `year' is kept as the fact.
+CREATE TABLE IF NOT EXISTS meetings (
+    tag        TEXT PRIMARY KEY,
+    title      TEXT NOT NULL,
+    year       INTEGER,
+    org_date   TEXT,
+    url        TEXT,
+    updated_at TEXT NOT NULL
+);
+
 -- One row per review request.  The token is what an editor receives by mail, so
 -- it lives here and nowhere else: the mail is the only copy, and a token that
 -- named nothing in a database would be a link that cannot be honoured.
@@ -107,6 +120,11 @@ CREATE TABLE IF NOT EXISTS reviews (
     decided_at   TEXT,
     decision     TEXT,
     comment      TEXT,
+    -- The submitter's address, so a decision has somebody to go to.  It is kept here
+    -- and nowhere else: not in the ledger, not on Zenodo.
+    submitter_email TEXT,
+    -- The BioHackathon the paper belongs to, chosen at submission.
+    meeting      TEXT,
     UNIQUE (version_id)
 );
 """
@@ -205,6 +223,8 @@ class Store:
             ("versions", "abstract_truncated", "INTEGER"),
             ("versions", "retired_at", "TEXT"),
             ("versions", "retired_reason", "TEXT"),
+            ("reviews", "submitter_email", "TEXT"),
+            ("reviews", "meeting", "TEXT"),
         ):
             present = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
             if column not in present:
@@ -428,6 +448,37 @@ class Store:
         rows = self.db.execute("SELECT * FROM versions ORDER BY id").fetchall()
         return [dict(row) for row in rows]
 
+    # -- meetings -----------------------------------------------------------
+
+    def replace_meetings(self, rows, updated_at=None):
+        """Replace the cached list.  It is a copy of somebody else's file, so the whole
+        table is replaced rather than merged: a meeting that disappears from the truth
+        list should disappear from here too."""
+        stamp = updated_at or now()
+        self.db.execute("DELETE FROM meetings")
+        self.db.executemany(
+            "INSERT INTO meetings (tag, title, year, org_date, url, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            [(row["tag"], row["title"], row.get("year"), row.get("org_date"),
+              row.get("url"), stamp) for row in rows],
+        )
+        self.db.commit()
+        return len(rows)
+
+    def meetings(self):
+        rows = self.db.execute(
+            "SELECT * FROM meetings ORDER BY year DESC, tag").fetchall()
+        return [dict(row) for row in rows]
+
+    def meetings_updated_at(self):
+        """When the cache was last refreshed, or None if it never was."""
+        row = self.db.execute("SELECT max(updated_at) AS at FROM meetings").fetchone()
+        return row["at"] if row and row["at"] else None
+
+    def meeting(self, tag):
+        row = self.db.execute("SELECT * FROM meetings WHERE tag = ?", (tag,)).fetchone()
+        return dict(row) if row else None
+
     # -- reviews ------------------------------------------------------------
 
     def review_token(self, recid, token):
@@ -493,6 +544,18 @@ class Store:
     def review_for_doi(self, doi):
         row = self.db.execute("SELECT * FROM reviews WHERE doi = ?", (doi,)).fetchone()
         return dict(row) if row else None
+
+    def set_review_contact(self, token, *, submitter_email=None, meeting=None):
+        """Record who submitted the paper and which BioHackathon it belongs to."""
+        current = self.review(token)
+        if current is None:
+            raise KeyError("no review with that token")
+        self.db.execute(
+            "UPDATE reviews SET submitter_email = coalesce(?, submitter_email),"
+            " meeting = coalesce(?, meeting) WHERE token = ?",
+            (submitter_email, meeting, token))
+        self.db.commit()
+        return self.review(token)
 
     def decide_review(self, token, decision, comment=None, *, replace=False):
         """Record an editorial decision, or replace the current one.
@@ -574,6 +637,8 @@ class Store:
         paper = self.paper_by_id(review["paper_id"])
         out = dict(review)
         out["title"] = paper.get("title")
+        out["submitter_email"] = review.get("submitter_email")
+        out["meeting"] = review.get("meeting")
         out["submitted_url"] = paper.get("submitted_url")
         out["git_url"] = paper.get("git_url")
         out["record"] = f"https://zenodo.org/records/{review['recid']}"

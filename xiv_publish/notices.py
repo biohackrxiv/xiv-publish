@@ -67,6 +67,14 @@ def abstract_section(review):
     return "\n".join(lines)
 
 
+def meeting_line(review):
+    """The BioHackathon, as the tag and title a submitter chose."""
+    tag = review.get("meeting")
+    if not tag:
+        return None
+    return f"{tag}"
+
+
 def identifiers(review):
     # Rows imported from the JSON index that predates the store carry a placeholder
     # in pdf_sha256 ("unknown:<recid>") because the file was never hashed then.
@@ -98,6 +106,12 @@ def review_request(review, base_url):
     if status:
         insert_at = 2 if len(rows) > 2 else len(rows)
         rows.insert(insert_at, f"  {'Status:':<12} {status}")
+    # Who submitted it, and for which meeting: the board needs both to act, and neither
+    # is on Zenodo.
+    if review.get("submitter_email"):
+        rows.append(f"  {'Submitter:':<12} {review['submitter_email']}")
+    if meeting_line(review):
+        rows.append(f"  {'Meeting:':<12} {meeting_line(review)}")
 
     body = "\n".join(
         [
@@ -119,6 +133,38 @@ def review_request(review, base_url):
         ]
     )
     return subject, body + "\n", editor_url
+
+
+def submission_received(review, base_url=""):
+    """The note a submitter gets: it is in review, and what happens next.
+
+    Deliberately plain.  It confirms receipt, names the record, and says the decision
+    will come by mail -- it does not repeat the review request, which is the board's.
+    """
+    title = review.get("title") or review.get("doi")
+    subject = f"[BioHackrXiv] Submission received: {title}"
+    rows = [
+        f"  {'Title:':<12} {title}",
+        (f"  {'DOI:':<12} {review['doi']}" if review.get("doi") else None),
+        (f"  {'Record:':<12} {review['record']}" if review.get("record") else None),
+        (f"  {'Meeting:':<12} {meeting_line(review)}" if meeting_line(review) else None),
+        (f"  {'Submitted:':<12} {review['submitted_at']}" if review.get("submitted_at") else None),
+        f"  {'Received:':<12} " + datetime.datetime.now(datetime.timezone.utc)
+        .isoformat(timespec="seconds"),
+    ]
+    body = "\n".join(
+        [f"Your submission to BioHackrXiv has been received and is in review.",
+         "",
+         *[row for row in rows if row],
+         "",
+         "The editorial board will decide, and you will be told by mail. Nothing else is",
+         "needed from you now; if the paper changes, submit a new version from the same",
+         "repository and it is reviewed as its own version.",
+         "",
+         "-- ",
+         SIGNATURE]
+    )
+    return subject, body + "\n", (review.get("submitter_email") or None)
 
 
 def ledger_section(ledger):

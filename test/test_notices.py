@@ -105,6 +105,34 @@ class ReviewRequestTest(unittest.TestCase):
                         body.index("Abstract (opening of the paper)"))
 
 
+class SubmitterTest(unittest.TestCase):
+    """The board needs to know who submitted, and for which meeting."""
+
+    def test_the_request_names_the_submitter_and_the_meeting(self):
+        _, body, _ = notices.review_request(
+            review(submitter_email="someone@example.org", meeting="BH26JP"),
+            "http://bosa:9292")
+        self.assertIn("Submitter:", body)
+        self.assertIn("someone@example.org", body)
+        self.assertIn("Meeting:", body)
+        self.assertIn("BH26JP", body)
+
+    def test_a_request_without_them_says_nothing_rather_than_a_blank_line(self):
+        _, body, _ = notices.review_request(review(), "http://bosa:9292")
+        self.assertNotIn("Submitter:", body)
+        self.assertNotIn("Meeting:", body)
+
+    def test_the_receipt_is_plain_and_names_the_record(self):
+        subject, body, to = notices.submission_received(
+            review(submitter_email="someone@example.org", meeting="BH26JP"))
+        self.assertIn("Submission received", subject)
+        self.assertEqual(to, "someone@example.org")
+        self.assertIn("is in review", body)
+        self.assertIn("10.5281/zenodo.2", body)
+        self.assertIn("BH26JP", body)
+        self.assertNotIn("Accept", body, "a receipt does not ask the submitter to decide")
+
+
 class DecisionTest(unittest.TestCase):
     def test_subject_names_the_verdict_and_the_doi(self):
         subject, _ = notices.decision(review(status="accepted"), comment="fine",
