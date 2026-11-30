@@ -110,27 +110,65 @@ class SubmitterTest(unittest.TestCase):
 
     def test_the_request_names_the_submitter_and_the_meeting(self):
         _, body, _ = notices.review_request(
-            review(submitter_email="someone@example.org", meeting="BH26JP"),
+            review(submitter_email="someone@example.org", meeting="BH26JP",
+                   meeting_title="DBCLS BioHackathon, Matsuyama, Japan, 2026",
+                   meeting_year=2026),
             "http://bosa:9292")
         self.assertIn("Submitter:", body)
         self.assertIn("someone@example.org", body)
         self.assertIn("Meeting:", body)
-        self.assertIn("BH26JP", body)
+        self.assertIn("DBCLS BioHackathon, Matsuyama, Japan, 2026", body)
+        self.assertNotIn("BH26JP", body,
+                         "the mail says the meeting, not the key the index uses")
+
+    def test_a_meeting_without_a_title_falls_back_to_its_tag(self):
+        _, body, _ = notices.review_request(review(meeting="XX99"), "http://bosa:9292")
+        self.assertIn("XX99", body)
 
     def test_a_request_without_them_says_nothing_rather_than_a_blank_line(self):
         _, body, _ = notices.review_request(review(), "http://bosa:9292")
         self.assertNotIn("Submitter:", body)
         self.assertNotIn("Meeting:", body)
 
+    def test_an_unknown_meeting_is_spelled_out_rather_than_looking_like_a_tag(self):
+        _, body, _ = notices.review_request(review(meeting="unknown"), "http://bosa:9292")
+        self.assertIn("unknown (not in the list of BioHackathons)", body)
+
     def test_the_receipt_is_plain_and_names_the_record(self):
         subject, body, to = notices.submission_received(
-            review(submitter_email="someone@example.org", meeting="BH26JP"))
+            review(submitter_email="someone@example.org", meeting="BH26JP",
+                   meeting_title="DBCLS BioHackathon, Matsuyama, Japan, 2026",
+                   meeting_year=2026))
         self.assertIn("Submission received", subject)
         self.assertEqual(to, "someone@example.org")
         self.assertIn("is in review", body)
         self.assertIn("10.5281/zenodo.2", body)
-        self.assertIn("BH26JP", body)
+        self.assertIn("DBCLS BioHackathon", body)
         self.assertNotIn("Accept", body, "a receipt does not ask the submitter to decide")
+
+
+class SubmitterDecisionTest(unittest.TestCase):
+    """The board and the submitter get the same verdict in their own words."""
+
+    def test_the_submitter_is_told_what_it_means_for_their_paper(self):
+        subject, body = notices.decision_to_submitter(
+            review(status="rejected"), comment="Out of scope.")
+        self.assertIn("Your submission was rejected", subject)
+        self.assertIn("is rejected", body)
+        self.assertIn("Out of scope.", body)
+        self.assertIn("submit a new version", body)
+
+    def test_an_acceptance_says_so_plainly(self):
+        subject, body = notices.decision_to_submitter(review(status="accepted"))
+        self.assertIn("accepted", subject)
+        self.assertIn("list of accepted publications", body)
+
+    def test_the_submitter_is_not_given_the_board_tools(self):
+        _, body = notices.decision_to_submitter(review(status="accepted"),
+                                                comment="fine",
+                                                base_url="http://bosa:9292")
+        self.assertNotIn("/editor/", body, "the editor link is the board's")
+        self.assertNotIn("ledgerEvent", body, "the JSON-LD record is the board's")
 
 
 class DecisionTest(unittest.TestCase):

@@ -180,8 +180,10 @@ class WriteAndVerifyTest(unittest.TestCase):
 
             # A file whose name and identifier disagree is what a hand-edited ledger
             # looks like.
+            # a different DOI, so this tests the name rule rather than the duplicate one
             bad = Path(root) / "papers" / "bhxiv-20261129-doi_10.5281_zenodo.111.jsonld"
-            bad.write_text(json.dumps(ledger.record_for(review())))
+            bad.write_text(json.dumps(ledger.record_for(
+                review(doi="10.5281/zenodo.111"))))
             failures = ledger.verify(root)
             self.assertEqual(len(failures), 1)
             self.assertIn("should be called", " ".join(failures[0][1]))
@@ -194,6 +196,32 @@ class WriteAndVerifyTest(unittest.TestCase):
             self.assertEqual(len(files), 1, "a withdrawal is a new state, not a second file")
             record = json.loads(Path(result["path"]).read_text())
             self.assertEqual(record["ledgerEvent"], "withdrawn")
+
+
+class DuplicateDoiTest(unittest.TestCase):
+    def test_two_records_for_one_doi_are_a_failure(self):
+        # This happened: a decision was reversed and the withdrawal was dated with the
+        # new decision, so it landed in a second file and the old one still said
+        # "accepted" -- and the index believed the old one.
+        with tempfile.TemporaryDirectory() as root:
+            accepted = ledger.record_for(review(), accepted_at="2026-11-28T15:02:15+00:00")
+            ledger.write(root, accepted)
+            withdrawn = ledger.record_for(review(), event="withdrawn", note="reversed",
+                                          accepted_at="2026-11-30T12:40:27+00:00")
+            ledger.write(root, withdrawn)
+            failures = ledger.verify(root)
+            self.assertEqual(len(failures), 1)
+            self.assertIn("has 2 records", " ".join(failures[0][1]))
+
+    def test_the_first_acceptance_is_what_dates_the_record(self):
+        # record_for prefers first_accepted_at, so a reversal rewrites the same file.
+        first = ledger.record_for(review(first_accepted_at="2026-11-28T15:02:15+00:00",
+                                         decided_at="2026-11-30T12:40:27+00:00"),
+                                  event="withdrawn", note="reversed")
+        self.assertEqual(first["dateAccepted"], "2026-11-28T15:02:15+00:00")
+        self.assertEqual(
+            ledger.record_filename(first["identifier"], first["dateAccepted"]),
+            "bhxiv-20261128-doi_10.5281_zenodo.24497647.jsonld")
 
 
 class IndexLintTest(unittest.TestCase):

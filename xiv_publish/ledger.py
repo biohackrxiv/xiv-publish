@@ -201,7 +201,10 @@ def record_for(review, *, event="accepted", note=None, accepted_at=None,
         "type": "Text",
         "publisher": "BioHackrXiv",
         "ledgerEvent": event,
-        "dateAccepted": accepted_at or review.get("decided_at") or review.get("accepted_at"),
+        # The first acceptance, when the review knows one: a decision that was later
+        # reversed must not move the date, and the file name is made of it.
+        "dateAccepted": (accepted_at or review.get("first_accepted_at")
+                         or review.get("decided_at") or review.get("accepted_at")),
         "pdfSha256": review.get("pdf_sha256"),
     }
     # Where the paper was built from.  Public anyway -- it is the repository the
@@ -500,6 +503,19 @@ def verify(root):
             problems.append(f"@context must name the ledger context, found {declared!r}")
         if problems:
             failures.append((str(path), problems))
+
+    by_identifier = {}
+    for path in files:
+        try:
+            identifier = json.loads(path.read_text()).get("identifier")
+        except (json.JSONDecodeError, OSError):
+            continue
+        by_identifier.setdefault(identifier, []).append(path.name)
+    for identifier, names in by_identifier.items():
+        if identifier and len(names) > 1:
+            failures.append((str(root / "papers"),
+                             [f"{identifier} has {len(names)} records ({', '.join(sorted(names))}): "
+                              "one DOI is one record, so one of these is wrong"]))
 
     index_file = root / "index.json"
     if index_file.exists():

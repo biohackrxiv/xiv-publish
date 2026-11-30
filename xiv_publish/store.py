@@ -639,6 +639,11 @@ class Store:
         out["title"] = paper.get("title")
         out["submitter_email"] = review.get("submitter_email")
         out["meeting"] = review.get("meeting")
+        # The long form, for anything a human reads; the tag stays as the machine's
+        # handle (it is what the index keys on and what the paper's header says).
+        chosen = self.meeting(review.get("meeting") or "")
+        out["meeting_title"] = (chosen or {}).get("title")
+        out["meeting_year"] = (chosen or {}).get("year")
         out["submitted_url"] = paper.get("submitted_url")
         out["git_url"] = paper.get("git_url")
         out["record"] = f"https://zenodo.org/records/{review['recid']}"
@@ -667,7 +672,13 @@ class Store:
             # Everything except the current decision: the last row is what the review
             # now says.  Comparing timestamps instead was a trap -- two decisions in the
             # same second looked like one.
-            out["previous_decisions"] = self.decisions_for(review["id"])[:-1]
+            decisions = self.decisions_for(review["id"])
+            out["previous_decisions"] = decisions[:-1]
+            # When an acceptance is later reversed, the acceptance did not move: the
+            # ledger file must keep the date it was accepted, or a withdrawal creates a
+            # second file for one DOI.
+            accepted_on = [row for row in decisions if row["status"] == "accepted"]
+            out["first_accepted_at"] = accepted_on[0]["decided_at"] if accepted_on else None
             out["version_number"] = self.version_number(review["version_id"])
             out["version_count"] = history["version_count"]
             out["first_submitted_at"] = history["first_submitted_at"]

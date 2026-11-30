@@ -68,11 +68,22 @@ def abstract_section(review):
 
 
 def meeting_line(review):
-    """The BioHackathon, as the tag and title a submitter chose."""
-    tag = review.get("meeting")
+    """The BioHackathon as a person would name it: the title, not the key.
+
+    A reader of the mail has no use for `BH26JP`; the index does, and it keys on the tag
+    in the ledger record.  So the tag is carried in the record and the title is said in
+    the mail.
+    """
+    tag = (review.get("meeting") or "").strip()
     if not tag:
         return None
-    return f"{tag}"
+    if tag == "unknown":
+        return "unknown (not in the list of BioHackathons)"
+    title = (review.get("meeting_title") or "").strip()
+    year = review.get("meeting_year")
+    if title and year and str(year) not in title:
+        return f"{title} ({year})"
+    return title or str(tag)
 
 
 def identifiers(review):
@@ -165,6 +176,51 @@ def submission_received(review, base_url=""):
          SIGNATURE]
     )
     return subject, body + "\n", (review.get("submitter_email") or None)
+
+
+def decision_to_submitter(review, *, comment=None, base_url=""):
+    """The same verdict, said to the author instead of to the board.
+
+    A separate message, addressed to one person: the reviewer is told what the board
+    decided, the submitter is told what it means for their paper.  Neither is ever
+    copied to the other -- two people who have not met should not learn each other's
+    address from us -- so this is a message with one recipient, and the board's copy
+    names the submitter only because the board needs to reply.
+
+    It carries no editor link and no ledger record: those are the board's tools, and a
+    submitter reading the JSON-LD would learn nothing they can act on.
+    """
+    status = review.get("status")
+    accepted = status == "accepted"
+    verb = "accepted" if accepted else "rejected"
+    subject = f"[BioHackrXiv] Your submission was {verb}: {review.get('title') or review.get('doi')}"
+    rows = [
+        f"  {'Decision:':<12} {verb.upper()}",
+        (f"  {'Title:':<12} {review['title']}" if review.get("title") else None),
+        (f"  {'DOI:':<12} {review['doi']}" if review.get("doi") else None),
+        (f"  {'Record:':<12} {review['record']}" if review.get("record") else None),
+        (f"  {'Meeting:':<12} {meeting_line(review)}" if meeting_line(review) else None),
+        (f"  {'Decided:':<12} {review['decided_at']}" if review.get("decided_at") else None),
+    ]
+    comment_lines = ["  " + line for line in (comment or "").strip().splitlines()] or ["  (none)"]
+    closing = ("Your paper is accepted for BioHackrXiv and is in the list of accepted "
+               "publications." if accepted else
+               "Revise the paper and submit a new version from the same repository and it "
+               "is reviewed as its own version; a decision covers the version it was made on.")
+    body = "\n".join(
+        [f"The editorial board has decided on your submission: it is {verb}.",
+         "",
+         *[row for row in rows if row],
+         "",
+         "Editor comment:",
+         *comment_lines,
+         "",
+         closing,
+         "",
+         "-- ",
+         SIGNATURE]
+    )
+    return subject, body + "\n"
 
 
 def ledger_section(ledger):
