@@ -636,6 +636,31 @@ class Store:
                            "has to be a new version")
         return True, None
 
+    def mark_spam(self, token, *, comment=None):
+        """Reject a submission as spam, without a mail to anybody.
+
+        A separate state from `rejected` because it means something different: no
+        review happened, nobody is written to, and the record of it is for the board's
+        own eyes.  It is still a *decision*, so the seven-day window applies and a
+        misclick can be undone by accepting afterwards.
+        """
+        current = self.review(token)
+        if current is None:
+            raise KeyError("no review with that token")
+        if current["status"] != "pending":
+            raise ValueError(f"this paper was already {current['status']}")
+        stamp = now()
+        note = comment or "rejected as spam"
+        self.db.execute(
+            "UPDATE reviews SET status = 'spam', decision = 'reject', comment = ?,"
+            " decided_at = ? WHERE token = ? AND status = 'pending'",
+            (note, stamp, token))
+        self.db.execute(
+            "INSERT INTO decisions (review_id, decision, status, comment, decided_at)"
+            " VALUES (?, 'reject', 'spam', ?, ?)", (current["id"], note, stamp))
+        self.db.commit()
+        return self.review(token)
+
     def decisions_for(self, review_id):
         rows = self.db.execute(
             "SELECT decision, status, comment, decided_at FROM decisions"

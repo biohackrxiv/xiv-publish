@@ -530,6 +530,29 @@ def cmd_review_request(args):
     return 0
 
 
+def cmd_review_mark_spam(args):
+    """Close a submission as spam: no mail to the submitter, no mail to anybody.
+
+    The reviewer is already looking at the mail they judged; a notification back to the
+    board would be telling them what they just did.  It is recorded as a decision, so it
+    can be undone within the window like any other.
+    """
+    store = Store(args.store, sandbox=args.sandbox)
+    try:
+        review = store.mark_spam(args.token, comment=args.comment)
+    except KeyError as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 3
+    data = store.to_json(review)
+    json.dump({"review": data, "status": data["status"], "decided_at": data["decided_at"],
+               "comment": data["comment"], "mail": None}, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
 def cmd_review_decide(args):
     """Record the decision, then say it -- to the board and to the submitter.
 
@@ -1134,6 +1157,13 @@ def main(argv=None):
     request_cmd.add_argument("--dry-run", action="store_true", help="do not send")
     request_cmd.add_argument("--store")
     request_cmd.set_defaults(func=cmd_review_request)
+
+    spam_cmd = commands.add_parser(
+        "review-mark-spam", help="close a submission as spam, quietly")
+    spam_cmd.add_argument("token")
+    spam_cmd.add_argument("--comment", default="rejected as spam")
+    spam_cmd.add_argument("--store")
+    spam_cmd.set_defaults(func=cmd_review_mark_spam)
 
     decide_cmd = commands.add_parser(
         "review-decide", help="accept or reject a paper and mail the decision")

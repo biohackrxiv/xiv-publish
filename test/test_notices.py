@@ -85,6 +85,12 @@ class ReviewRequestTest(unittest.TestCase):
         subject, _, _ = notices.review_request(review(), "http://bosa:9292")
         self.assertIn("Review requested", subject)
 
+    def test_the_board_gets_a_one_click_spam_link(self):
+        _, body, _ = notices.review_request(review(), "http://bosa:9292")
+        self.assertIn("spam", body.lower())
+        self.assertIn("http://bosa:9292/editor/abc123/spam", body,
+                      "one click, no token in a query string, no confirmation")
+
     def test_the_editor_link_is_built_from_the_token_and_the_doi(self):
         _, body, url = notices.review_request(review(), "http://bosa:9292")
         self.assertEqual("http://bosa:9292/editor/abc123/10.5281/zenodo.2", url)
