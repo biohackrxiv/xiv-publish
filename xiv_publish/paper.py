@@ -162,6 +162,22 @@ def abstract_excerpt(body, lines=10, width=74):
     }
 
 
+def excerpt_from_text(text, lines=10, width=74):
+    """An excerpt from prose that arrived as HTML: Zenodo's `description' is `<p>…'.
+
+    Same shape as abstract_excerpt, because the same thing is being made: the opening of
+    an abstract, wrapped, for a mail message -- only the source differs (a record's
+    description rather than a paper.md).
+    """
+    plain = _plain(HTML_COMMENT.sub("", str(text or "")))
+    wrapped = textwrap.wrap(plain, width=width) if plain else []
+    return {
+        "excerpt": "\n".join(wrapped[:lines]),
+        "lines": len(wrapped),
+        "truncated": len(wrapped) > lines,
+    }
+
+
 def as_html(text):
     """Enough markdown for a Zenodo description: paragraphs, emphasis, links."""
     paragraphs = []

@@ -436,6 +436,26 @@ class Store:
         return dict(self.db.execute(
             "SELECT * FROM versions WHERE recid = ?", (recid,)).fetchone())
 
+    def set_version_metadata(self, version_id, *, authors=None, abstract=None,
+                             abstract_lines=None, abstract_truncated=None):
+        """Fill in what a version should have said, when it was recorded without it.
+
+        Covers two holes: versions deposited before the store kept authors and the
+        abstract excerpt, and versions adopted from a record (which never had them).
+        """
+        self.db.execute(
+            "UPDATE versions SET authors = coalesce(?, authors),"
+            " abstract = coalesce(?, abstract),"
+            " abstract_lines = coalesce(?, abstract_lines),"
+            " abstract_truncated = coalesce(?, abstract_truncated) WHERE id = ?",
+            (json.dumps(authors) if authors is not None else None, abstract,
+             abstract_lines,
+             None if abstract_truncated is None else int(bool(abstract_truncated)),
+             version_id))
+        self.db.commit()
+        row = self.db.execute("SELECT * FROM versions WHERE id = ?", (version_id,)).fetchone()
+        return dict(row) if row else None
+
     def record_sha256(self, version_id, sha256):
         """Fill in a digest that was never recorded, measured from the record itself.
 

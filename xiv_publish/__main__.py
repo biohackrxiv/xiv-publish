@@ -35,7 +35,8 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 
-from .paper import (PaperError, abstract_excerpt, contribution_key, read_paper, source_files,
+from .paper import (PaperError, abstract_excerpt, contribution_key, excerpt_from_text,
+                    read_paper, source_files,
                     zenodo_metadata)
 from .store import Store, candidate_keys, file_sha256, paper_key
 from . import mail as mail_transport
@@ -688,6 +689,9 @@ def cmd_adopt(args):
         return 2
     sha256 = file_sha256(pdf_path)
 
+    # The record's own description is the abstract; both it and the creators are what a
+    # review mail shows, and a record that was only adopted had neither in the store.
+    excerpt = excerpt_from_text(metadata.get("description")) if metadata.get("description") else None
     store = Store(args.store, sandbox=args.sandbox)
     paper = _StorePaper(title, metadata.get("creators") or [], args.repo_url)
     row = store.record_paper(paper, conceptrecid=conceptrecid,
@@ -699,8 +703,9 @@ def cmd_adopt(args):
                              submitted_from=args.repo_url or f"zenodo:{args.recid}",
                              authors=[c.get("name") for c in (metadata.get("creators") or [])
                                       if c.get("name")],
-                             abstract=args.abstract, abstract_lines=None,
-                             abstract_truncated=None)
+                             abstract=(excerpt or {}).get("excerpt") or args.abstract,
+                             abstract_lines=(excerpt or {}).get("lines"),
+                             abstract_truncated=(excerpt or {}).get("truncated"))
     except sqlite3.IntegrityError as error:
         print(f"already recorded, or an identical PDF is: {error}", file=sys.stderr)
         return 3
@@ -879,6 +884,46 @@ def cmd_retire(args):
                 store, data, args.ledger, args.reason or "record deleted on Zenodo",
                 push=getattr(args, "push", False))
     json.dump(result, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
+def cmd_backfill(args):
+    """Fill in authors and the abstract for versions recorded without them.
+
+    Two holes are covered: versions deposited before the store kept these, and versions
+    adopted from a record.  Zenodo has both -- `creators' and `description' -- so the
+    store can learn what the deposit has been saying all along, without re-depositing.
+    """
+    store = Store(args.store, sandbox=args.sandbox)
+    versions = ([v for v in store.all_versions() if v["recid"] == args.recid]
+                if args.recid else store.all_versions())
+    report = []
+    for version in versions:
+        if version["retired_at"]:
+            continue
+        wants_authors = not version["authors"]
+        wants_abstract = not version["abstract"]
+        if not (wants_authors or wants_abstract):
+            continue
+        status, record = _zenodo_record(version["recid"], sandbox=args.sandbox)
+        if status != 200:
+            report.append({"recid": version["recid"], "error": f"HTTP {status}"})
+            continue
+        metadata = record.get("metadata") or {}
+        authors = [c.get("name") for c in (metadata.get("creators") or []) if c.get("name")]
+        excerpt = excerpt_from_text(metadata.get("description") or "")
+        entry = {"recid": version["recid"], "authors": wants_authors, "abstract": wants_abstract}
+        if not args.dry_run:
+            store.set_version_metadata(
+                version["id"],
+                authors=authors if wants_authors and authors else None,
+                abstract=(excerpt["excerpt"] or None) if wants_abstract else None,
+                abstract_lines=excerpt["lines"] if wants_abstract else None,
+                abstract_truncated=excerpt["truncated"] if wants_abstract else None)
+            entry["filled"] = True
+        report.append(entry)
+    json.dump({"dry_run": args.dry_run, "versions": report}, sys.stdout, indent=2)
     sys.stdout.write("\n")
     return 0
 
@@ -1228,6 +1273,13 @@ def main(argv=None):
     retire_cmd.add_argument("--push", action="store_true")
     retire_cmd.add_argument("--store")
     retire_cmd.set_defaults(func=cmd_retire)
+
+    backfill_cmd = commands.add_parser(
+        "backfill", help="fill in authors and the abstract from the record itself")
+    backfill_cmd.add_argument("--recid", type=int, help="only this record")
+    backfill_cmd.add_argument("--dry-run", action="store_true")
+    backfill_cmd.add_argument("--store")
+    backfill_cmd.set_defaults(func=cmd_backfill)
 
     reconcile_cmd = commands.add_parser(
         "reconcile", help="retire versions whose Zenodo records no longer exist")

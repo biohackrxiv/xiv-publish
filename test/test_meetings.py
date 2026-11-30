@@ -152,3 +152,25 @@ class _Paper:
     def __init__(self, title, header):
         self.title = title
         self.header = header
+
+
+class ExcerptFromTextTest(unittest.TestCase):
+    """Zenodo's description is HTML prose; the mail needs the same excerpt as a paper."""
+
+    def test_html_is_reduced_to_wrapped_prose(self):
+        from xiv_publish.paper import excerpt_from_text
+        excerpt = excerpt_from_text("<p>First sentence. Second sentence.</p><p>New para.</p>",
+                                    lines=2, width=40)
+        self.assertEqual(excerpt["excerpt"].count("\n"), 1, "two wrapped lines")
+        self.assertNotIn("<p>", excerpt["excerpt"])
+        self.assertTrue(excerpt["lines"] >= 2)
+
+    def test_it_reports_that_it_stopped_short(self):
+        from xiv_publish.paper import excerpt_from_text
+        excerpt = excerpt_from_text("word " * 200, lines=3, width=40)
+        self.assertEqual(len(excerpt["excerpt"].splitlines()), 3)
+        self.assertTrue(excerpt["truncated"])
+
+    def test_nothing_in_nothing_out(self):
+        from xiv_publish.paper import excerpt_from_text
+        self.assertEqual(excerpt_from_text(None)["excerpt"], "")
