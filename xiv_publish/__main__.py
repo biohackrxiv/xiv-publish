@@ -412,11 +412,12 @@ def cmd_review_show(args):
 # -- the two notices the review workflow sends ------------------------------
 
 def _recipients(explicit):
-    """Who hears about what: the board asks, the board and the submitter decide.
+    """Recipients for a message that has more than one legitimate audience.
 
-    The submitter has no address of their own yet -- the deposit does not collect
-    one -- so SUBMITTER_EMAIL is where that placeholder lives, and every command
-    takes --mail-to so the caller can be explicit instead.
+    Used by `mail` alone: the notices the review flow sends are always addressed to one
+    party -- the board's request, the submitter's receipt, the board's decision, the
+    submitter's decision -- so nobody is ever copied to anybody.  SUBMITTER_EMAIL is
+    still the fallback for a review that predates the submitter field.
     """
     if explicit:
         return list(dict.fromkeys(explicit))
@@ -472,18 +473,26 @@ def cmd_review_request(args):
     except KeyError as error:
         print(str(error), file=sys.stderr)
         return 2
-    if args.submitter or args.meeting:
-        # The meeting must be one the list actually holds; a free-text meeting would be
-        # a typo nobody could match later.
-        if args.meeting:
-            meetings.refresh(store)                  # weekly, so this is usually free
-            if store.meeting(args.meeting) is None:
-                print(f"unknown meeting {args.meeting!r}: run `xiv-publish meetings` "
-                      "for the list", file=sys.stderr)
-                return 2
+    # Every submission names a meeting: the one chosen, or the sentinel when the right
+    # one is not in the list.  A free-text meeting would be a typo nobody could match
+    # later, so anything other than the sentinel has to be in the cached list.
+    chosen = (args.meeting or "").strip() or meetings.UNKNOWN
+    chosen_title = None
+    if chosen != meetings.UNKNOWN:
+        meetings.refresh(store)                      # weekly, so this is usually free
+        entry = store.meeting(chosen)
+        if entry is None:
+            print(f"unknown meeting {chosen!r}: run `xiv-publish meetings` for the "
+                  f"list, or say {meetings.UNKNOWN!r}", file=sys.stderr)
+            return 2
+        # Kept as it is written now: the list is refreshed weekly and a meeting can be
+        # renamed or dropped, but this submission chose this wording.
+        chosen_title = entry.get("title")
+    if args.submitter or chosen:
         review = store.set_review_contact(review["token"],
                                           submitter_email=args.submitter,
-                                          meeting=args.meeting)
+                                          meeting=chosen,
+                                          meeting_title=chosen_title)
     data = store.to_json(review)
     data["deposit_action"] = args.deposit_action
     url_path = f"/editor/{data['token']}/{data['doi']}"
@@ -589,7 +598,19 @@ def cmd_review_decide(args):
             ledger_result = {"error": str(error)}
     subject, body = notices.decision(data, comment=args.comment, base_url=args.base_url,
                                      ledger=ledger_result)
-    result = _send(subject, body, _recipients(args.mail_to), dry_run=args.dry_run)
+    # Two messages, never one with two recipients: the board hears what was decided, the
+    # submitter hears what it means for their paper.  Nobody is copied to anybody.
+    board = list(args.mail_to) if args.mail_to else [
+        os.environ.get("EDITOR_EMAIL", "pat@thebird.nl")]
+    result = _send(subject, body, board, dry_run=args.dry_run)
+    submitter = (data.get("submitter_email")
+                 or os.environ.get("SUBMITTER_EMAIL", "")).strip()
+    submitter_result = None
+    if submitter and submitter not in board:
+        said_subject, said_body = notices.decision_to_submitter(
+            data, comment=args.comment, base_url=args.base_url)
+        submitter_result = _send(said_subject, said_body, [submitter],
+                                 dry_run=args.dry_run)
     json.dump(
         {
             # The whole review, not just the verdict: a caller that re-renders its page
@@ -604,6 +625,7 @@ def cmd_review_decide(args):
             "subject": subject,
             "body": body if args.show_body else None,
             "mail": result,
+            "submitter_mail": submitter_result,
         },
         sys.stdout,
         indent=2,
@@ -1103,7 +1125,8 @@ def main(argv=None):
                              help="the submitter's address: it goes into the board's "
                                   "mail and gets a receipt, and is stored nowhere else")
     request_cmd.add_argument("--meeting", metavar="TAG",
-                             help="the BioHackathon this paper belongs to")
+                             help=f"the BioHackathon this paper belongs to "
+                                  f"(default: {meetings.UNKNOWN})")
     request_cmd.add_argument("--to", dest="mail_to", action="append", metavar="ADDR")
     request_cmd.add_argument("--show-body", action="store_true", help="include the message text")
     request_cmd.add_argument("--dry-run", action="store_true", help="do not send")

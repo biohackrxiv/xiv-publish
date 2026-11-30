@@ -116,3 +116,39 @@ class SelectableTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StoredTitleTest(unittest.TestCase):
+    """The chosen wording belongs to the submission, not to the list it came from."""
+
+    def setUp(self):
+        self.store = make_store()
+        self.store.replace_meetings([
+            {"tag": "BH26JP", "title": "DBCLS BioHackathon, Matsuyama, Japan, 2026",
+             "year": 2026, "org_date": "2026-01-01", "url": None}])
+        self.store.record_paper(_Paper("A paper", {"git_url": "https://e/x"}),
+                                conceptrecid=1, concept_doi="10.5281/zenodo.1")
+        self.store.record_version(1, recid=2, doi="10.5281/zenodo.2",
+                                  pdf_sha256="a" * 64)
+        self.store.review_token(2, "tok")
+
+    def test_the_title_is_stored_and_survives_the_list_changing(self):
+        self.store.set_review_contact("tok", meeting="BH26JP",
+                                      meeting_title="DBCLS BioHackathon, Matsuyama, Japan, 2026")
+        # the list is replaced by the weekly refresh, and this meeting is gone from it
+        self.store.replace_meetings([])
+        data = self.store.to_json(self.store.review("tok"))
+        self.assertEqual(data["meeting"], "BH26JP")
+        self.assertEqual(data["meeting_title"],
+                         "DBCLS BioHackathon, Matsuyama, Japan, 2026")
+
+    def test_an_older_review_falls_back_to_the_cache(self):
+        self.store.set_review_contact("tok", meeting="BH26JP")   # no title stored
+        data = self.store.to_json(self.store.review("tok"))
+        self.assertEqual(data["meeting_title"], "DBCLS BioHackathon, Matsuyama, Japan, 2026")
+
+
+class _Paper:
+    def __init__(self, title, header):
+        self.title = title
+        self.header = header

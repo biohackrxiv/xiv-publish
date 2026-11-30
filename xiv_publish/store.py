@@ -123,8 +123,11 @@ CREATE TABLE IF NOT EXISTS reviews (
     -- The submitter's address, so a decision has somebody to go to.  It is kept here
     -- and nowhere else: not in the ledger, not on Zenodo.
     submitter_email TEXT,
-    -- The BioHackathon the paper belongs to, chosen at submission.
+    -- The BioHackathon the paper belongs to, as chosen at submission: the tag the
+    -- index keys on, and the title as the list spelled it that day.  The list is
+    -- refreshed weekly, so a title looked up later could differ or be gone.
     meeting      TEXT,
+    meeting_title TEXT,
     UNIQUE (version_id)
 );
 """
@@ -225,6 +228,7 @@ class Store:
             ("versions", "retired_reason", "TEXT"),
             ("reviews", "submitter_email", "TEXT"),
             ("reviews", "meeting", "TEXT"),
+            ("reviews", "meeting_title", "TEXT"),
         ):
             present = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
             if column not in present:
@@ -545,15 +549,23 @@ class Store:
         row = self.db.execute("SELECT * FROM reviews WHERE doi = ?", (doi,)).fetchone()
         return dict(row) if row else None
 
-    def set_review_contact(self, token, *, submitter_email=None, meeting=None):
-        """Record who submitted the paper and which BioHackathon it belongs to."""
+    def set_review_contact(self, token, *, submitter_email=None, meeting=None,
+                           meeting_title=None):
+        """Record who submitted the paper, and which BioHackathon it belongs to.
+
+        The title is stored beside the tag rather than looked up when a mail is built:
+        the list it came from is somebody else's file, refreshed weekly, and a meeting
+        can be renamed or dropped from it.  What the submitter chose is a fact about
+        the submission, and it keeps its wording.
+        """
         current = self.review(token)
         if current is None:
             raise KeyError("no review with that token")
         self.db.execute(
             "UPDATE reviews SET submitter_email = coalesce(?, submitter_email),"
-            " meeting = coalesce(?, meeting) WHERE token = ?",
-            (submitter_email, meeting, token))
+            " meeting = coalesce(?, meeting),"
+            " meeting_title = coalesce(?, meeting_title) WHERE token = ?",
+            (submitter_email, meeting, meeting_title, token))
         self.db.commit()
         return self.review(token)
 
@@ -639,11 +651,12 @@ class Store:
         out["title"] = paper.get("title")
         out["submitter_email"] = review.get("submitter_email")
         out["meeting"] = review.get("meeting")
-        # The long form, for anything a human reads; the tag stays as the machine's
-        # handle (it is what the index keys on and what the paper's header says).
-        chosen = self.meeting(review.get("meeting") or "")
-        out["meeting_title"] = (chosen or {}).get("title")
-        out["meeting_year"] = (chosen or {}).get("year")
+        # The long form, as it was when the paper was submitted.  The cache is only a
+        # fallback, for a review recorded before the title was stored.
+        title = review.get("meeting_title")
+        fallback = {} if title else (self.meeting(review.get("meeting") or "") or {})
+        out["meeting_title"] = title or fallback.get("title")
+        out["meeting_year"] = fallback.get("year")
         out["submitted_url"] = paper.get("submitted_url")
         out["git_url"] = paper.get("git_url")
         out["record"] = f"https://zenodo.org/records/{review['recid']}"
