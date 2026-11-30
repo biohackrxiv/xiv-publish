@@ -258,6 +258,10 @@ def cmd_submit(args):
                 f"{paper.title!r} is in the store but has no deposited version, so "
                 "there is nothing to make a new version of")
         draft = zenodo.new_version(latest["recid"])
+        # A version draft inherits the *previous* version's metadata, so without this a
+        # corrected title, a new author or the meeting keyword would never reach the
+        # record: every version would carry what version one said.
+        zenodo.update_metadata(draft["id"], metadata)
         print(f"opened a version draft of {concept_doi}: {draft['id']}", file=sys.stderr)
         action = "version"
     else:
@@ -693,6 +697,67 @@ def cmd_audit(args):
     return 1 if problems else 0
 
 
+def cmd_retag(args):
+    """Add the meeting to the keywords of deposits that were made without it.
+
+    The event already goes into a *new* deposit's keywords, but a version draft
+    inherits the previous version's metadata -- so everything deposited before that was
+    fixed carries keywords that stopped being right when the concept started.
+
+    Editing a published record means opening a draft of it, putting its own metadata
+    back with one subject added, and publishing that draft: same record, same DOI, no
+    new version.  It is additive on purpose -- the metadata is round-tripped from the
+    record itself, so nothing but the keyword can change.
+    """
+    store = Store(args.store, sandbox=args.sandbox)
+    meeting = (args.event or "").strip()
+    if not meeting and args.from_paper:
+        from .paper import read_paper
+        meeting = str(read_paper(args.from_paper).header.get("event") or "").strip()
+    if not meeting:
+        print("no meeting to add: pass --event or --from-paper", file=sys.stderr)
+        return 2
+
+    if args.recid:
+        versions = [v for v in store.all_versions() if v["recid"] == args.recid]
+        if not versions:
+            print(f"no version with recid {args.recid}", file=sys.stderr)
+            return 2
+    else:
+        versions = [v for v in store.all_versions() if not v["retired_at"]]
+
+    zenodo = _client(args)
+    report = []
+    for version in versions:
+        recid = version["recid"]
+        try:
+            metadata = zenodo.record_metadata(recid)
+        except ZenodoError as error:
+            report.append({"recid": recid, "error": str(error)})
+            continue
+        subjects = list(metadata.get("subjects") or [])
+        if any((s or {}).get("subject") == meeting for s in subjects):
+            report.append({"recid": recid, "subjects": subjects, "changed": False})
+            continue
+        metadata["subjects"] = subjects + [{"subject": meeting}]
+        entry = {"recid": recid,
+                 "before": [s.get("subject") for s in subjects],
+                 "after": [s.get("subject") for s in metadata["subjects"]]}
+        if not args.dry_run:
+            try:
+                zenodo.edit_draft(recid)
+                zenodo.update_record_draft(recid, metadata)
+                zenodo.publish_edit(recid)
+                entry["changed"] = True
+            except ZenodoError as error:
+                entry["error"] = str(error)
+        report.append(entry)
+    json.dump({"meeting": meeting, "dry_run": args.dry_run, "deposits": report},
+              sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 1 if any("error" in e for e in report) else 0
+
+
 # -- records that stop existing --------------------------------------------
 
 def _withdraw_from_ledger(store, data, ledger_path, reason, push=False):
@@ -863,6 +928,10 @@ def cmd_ledger_import(args):
         record["event"] = given["event"]
     if given.get("isVersionOf"):
         record["isVersionOf"] = given["isVersionOf"]
+    # A withdrawal that is imported must keep the date it actually happened: record_for
+    # stamps "now" for a fresh withdrawal, which is right when it *is* now.
+    if given.get("dateWithdrawn") and record.get("ledgerEvent") == "withdrawn":
+        record["dateWithdrawn"] = given["dateWithdrawn"]
 
     if args.dry_run:
         json.dump(record, sys.stdout, indent=2)
@@ -1071,6 +1140,15 @@ def main(argv=None):
     reconcile_cmd.add_argument("--push", action="store_true")
     reconcile_cmd.add_argument("--store")
     reconcile_cmd.set_defaults(func=cmd_reconcile)
+
+    retag_cmd = commands.add_parser(
+        "retag", help="add the meeting to the keywords of deposits made without it")
+    retag_cmd.add_argument("--recid", type=int, help="only this record")
+    retag_cmd.add_argument("--event", help="the meeting to add (e.g. Fukuoka2019)")
+    retag_cmd.add_argument("--from-paper", help="take the meeting from this paper's header")
+    retag_cmd.add_argument("--dry-run", action="store_true", help="say what would change")
+    retag_cmd.add_argument("--store")
+    retag_cmd.set_defaults(func=cmd_retag)
 
     audit_cmd = commands.add_parser(
         "audit", help="check each version: record exists, bytes match, the PDF prints "

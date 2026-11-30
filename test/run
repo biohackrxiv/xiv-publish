@@ -1,0 +1,21 @@
+#!/bin/sh
+# Run the suite the way the tool runs.
+#
+# paper.py imports PyYAML, and __main__ imports paper, so the tests need the modules
+# the installed wrapper puts on PYTHONPATH -- the system python has no PyYAML.  This
+# script lifts that PYTHONPATH out of the wrapper instead of asking anyone to remember
+# it, and falls back to whatever python is to hand when there is no profile.
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(dirname "$here")
+profile=${PREVIEW_PROFILE:-$HOME/.local/share/preview/profile}
+
+if [ -r "$profile/bin/xiv-publish" ]; then
+    from_profile=$(sed -n 's/^export PYTHONPATH="\([^"]*\)".*/\1/p' "$profile/bin/xiv-publish" \
+                   | sed 's/${PYTHONPATH:+:}$PYTHONPATH//')
+    PYTHONPATH="$from_profile${PYTHONPATH:+:$PYTHONPATH}"
+    export PYTHONPATH
+fi
+
+cd "$root"
+exec python3 -m unittest discover -s test "$@"

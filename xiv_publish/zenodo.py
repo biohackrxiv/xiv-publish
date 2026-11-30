@@ -84,10 +84,11 @@ class Zenodo:
 
     # -- plumbing ----------------------------------------------------------
 
-    def _request(self, method, url, *, body=None, content_type=None):
+    def _request(self, method, url, *, body=None, content_type=None,
+                 accept="application/json"):
         headers = {
             "Authorization": "Bearer " + self.token,
-            "Accept": "application/json",
+            "Accept": accept,
             "User-Agent": USER_AGENT,
         }
         if body is not None:
@@ -152,6 +153,37 @@ class Zenodo:
         return self._json_request(
             "PUT", f"/deposit/depositions/{deposition_id}", {"metadata": metadata}
         )
+
+    # -- editing a published record ---------------------------------------
+    # The legacy deposit API refuses a PUT on a record that is already published (404);
+    # the records API edits one by opening a draft of it, putting the metadata back and
+    # publishing that draft, which updates the record *in place* -- same recid, same
+    # DOI, no new version.  Editing is additive here by construction: the metadata is
+    # the record's own, round-tripped, with one field added.
+
+    RECORDS_ACCEPT = "application/vnd.inveniordm.v1+json"
+
+    def record_metadata(self, recid):
+        """A published record's metadata, in the shape the records API edits."""
+        return self._request(
+            "GET", f"{self.base_url}/records/{recid}",
+            accept=self.RECORDS_ACCEPT)[1].get("metadata") or {}
+
+    def edit_draft(self, recid):
+        return self._request("POST", f"{self.base_url}/records/{recid}/draft",
+                             body=b"", content_type="application/json",
+                             accept=self.RECORDS_ACCEPT)[1]
+
+    def update_record_draft(self, recid, metadata):
+        return self._request("PUT", f"{self.base_url}/records/{recid}/draft",
+                             body=json.dumps({"metadata": metadata}).encode(),
+                             accept=self.RECORDS_ACCEPT)[1]
+
+    def publish_edit(self, recid):
+        return self._request(
+            "POST", f"{self.base_url}/records/{recid}/draft/actions/publish",
+            body=b"", content_type="application/json",
+            accept=self.RECORDS_ACCEPT)[1]
 
     def publish_deposition(self, deposition_id, attempts=3):
         """Publish a draft: the record becomes public and its DOI is registered.
