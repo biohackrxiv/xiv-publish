@@ -52,9 +52,14 @@ CONTEXT = {
         "dateAccepted": {"@id": "dcterms:dateAccepted", "@type": "xsd:dateTime"},
         "dateWithdrawn": {"@id": "bhxiv:dateWithdrawn", "@type": "xsd:dateTime"},
 
-        "event": {"@id": "bhxiv:ledgerEvent", "@type": "@vocab"},
+        # The state of the record, and the BioHackathon the paper belongs to: two
+        # different things that would both like to be called "event".  The state keeps
+        # the LedgerEvent name, and "event" is left for the meeting, because that is
+        # what a paper's header calls it ("event: Fukuoka2019").
+        "ledgerEvent": {"@id": "bhxiv:ledgerEvent", "@type": "@vocab"},
         "accepted": "bhxiv:Accepted",
         "withdrawn": "bhxiv:Withdrawn",
+        "event": "bhxiv:event",
         "pdfSha256": "bhxiv:pdfSha256",
         "Text": "dcmitype:Text",
     }
@@ -91,7 +96,7 @@ JSONLD_KEYWORDS = {"@context", "@type", "@id"}
 # pdfSha256 is required rather than optional: an acceptance that does not name the
 # bytes it accepted cannot notice the record's files being replaced.
 REQUIRED = ("@context", "@type", "@id", "identifier", "title", "dateAccepted",
-            "event", "pdfSha256")
+            "ledgerEvent", "pdfSha256")
 EVENTS = {"accepted", "withdrawn"}
 
 DOI_RE = re.compile(r"^10\.\d{4,9}/\S+$")
@@ -106,7 +111,57 @@ def context_document():
     return dict(CONTEXT)
 
 
-def path_for(doi, root):
+def record_filename(doi, accepted_at):
+    """`bhxiv-20261129-doi_10.5281_zenodo.24629504.jsonld`.
+
+    The acceptance date leads because that is the order a reader looks at a directory
+    in, and because a ledger is a list of decisions rather than a list of DOIs.  The
+    name stays a pure function of the record -- identifier and dateAccepted -- so
+    verification can derive it back and check that the two agree.
+    """
+    if not DOI_RE.match(doi or ""):
+        raise LedgerError(f"not a DOI: {doi!r}")
+    if not accepted_at:
+        raise LedgerError("a record needs dateAccepted: it is in the file name")
+    try:
+        day = datetime.datetime.fromisoformat(
+            str(accepted_at).replace("Z", "+00:00")).strftime("%Y%m%d")
+    except ValueError as error:
+        raise LedgerError(f"dateAccepted is not a date: {accepted_at!r}") from error
+    return f"bhxiv-{day}-doi_{doi.replace('/', '_')}.jsonld"
+
+
+FILENAME_RE = re.compile(r"^bhxiv-(\d{8})-doi_(.+)$")
+
+
+def expected_filename(record):
+    """The name this record must have, or None if it cannot have one."""
+    try:
+        return record_filename(record.get("identifier"), record.get("dateAccepted"))
+    except LedgerError:
+        return None
+
+
+def doi_and_date_from_filename(path):
+    """What the name claims: (doi, YYYYMMDD), or None if it claims nothing.
+
+    The extension is not part of the claim: `.json` records written before the rename
+    still have the dated stem, and they should still be checkable.
+    """
+    path = Path(path)
+    stem = path.name
+    for suffix in RECORD_SUFFIXES:
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    match = FILENAME_RE.match(stem)
+    if not match:
+        return None
+    day, rest = match.groups()
+    return rest.replace("_", "/", 1), day
+
+
+def path_for(doi, accepted_at, root):
     """Where a DOI's record lives: the slash flattened, one file per version.
 
     One file per DOI and not one append-only list, because two acceptances landing at
@@ -117,9 +172,7 @@ def path_for(doi, root):
     who opens the directory should be told that rather than left to infer it from an
     `@context` they may not scroll to.
     """
-    if not DOI_RE.match(doi or ""):
-        raise LedgerError(f"not a DOI: {doi!r}")
-    return Path(root) / "papers" / (doi.replace("/", "_") + ".jsonld")
+    return Path(root) / "papers" / record_filename(doi, accepted_at)
 
 
 def record_for(review, *, event="accepted", note=None, accepted_at=None,
@@ -147,7 +200,7 @@ def record_for(review, *, event="accepted", note=None, accepted_at=None,
         "title": review.get("title") or "",
         "type": "Text",
         "publisher": "BioHackrXiv",
-        "event": event,
+        "ledgerEvent": event,
         "dateAccepted": accepted_at or review.get("decided_at") or review.get("accepted_at"),
         "pdfSha256": review.get("pdf_sha256"),
     }
@@ -157,6 +210,12 @@ def record_for(review, *, event="accepted", note=None, accepted_at=None,
     origin = review.get("submitted_url") or review.get("git_url")
     if origin:
         record["source"] = origin
+    # The BioHackathon, as the paper's own header names it.  Zenodo deposits do not
+    # carry it yet (it would come from the keywords); migrated OSF records do, because
+    # bhxiv-index has kept the meeting code all along.
+    meeting = review.get("event") or review.get("meeting")
+    if meeting:
+        record["event"] = meeting
     concept = review.get("concept_doi")
     if concept:
         record["isVersionOf"] = f"https://doi.org/{concept}"
@@ -201,9 +260,9 @@ def lint(record, *, expect_doi=None, context=None):
     if expect_doi and doi != expect_doi:
         problems.append(f"identifier {doi!r} does not match the file name's {expect_doi!r}")
 
-    event = record.get("event")
+    event = record.get("ledgerEvent")
     if event is not None and event not in EVENTS:
-        problems.append(f"event {event!r} is not one of {sorted(EVENTS)}")
+        problems.append(f"ledgerEvent {event!r} is not one of {sorted(EVENTS)}")
 
     for key in ("dateAccepted", "dateWithdrawn"):
         value = record.get(key)
@@ -256,7 +315,7 @@ def write(root, record, *, commit_message=None, push=False):
     if not context_file.exists() or context_file.read_text() != fresh:
         context_file.write_text(fresh)
 
-    path = path_for(record["identifier"], root)
+    path = path_for(record["identifier"], record.get("dateAccepted"), root)
     path.write_text(json.dumps(record, indent=2) + "\n")
 
     # The record travels back with the result: a caller that announces the
@@ -271,7 +330,7 @@ def write(root, record, *, commit_message=None, push=False):
 def _git(root, record, message, *, push=False):
     """Commit the record.  A git failure is reported, never raised: the acceptance
     itself is in the database already, and the file is on disk either way."""
-    path = path_for(record["identifier"], root)
+    path = path_for(record["identifier"], record.get("dateAccepted"), root)
 
     def run(*args):
         return subprocess.run(["git", "-C", str(root), *args],
@@ -426,8 +485,16 @@ def verify(root):
         except json.JSONDecodeError as error:
             failures.append((str(path), [f"not valid JSON: {error}"]))
             continue
-        expected_doi = path.stem.replace("_", "/", 1)
-        problems = lint(record, expect_doi=expected_doi, context=context)
+        problems = lint(record, context=context)
+        # Compare the name against the one this record *derives*, rather than parsing
+        # the name back: a DOI may contain several slashes (10.37044/osf.io/ghzcx) and
+        # flattening them is not reversible.
+        expected = expected_filename(record)
+        if expected is None:
+            problems.append("the record cannot be named: identifier and dateAccepted "
+                            "are what the file name is made of")
+        elif path.name != expected:
+            problems.append(f"the file should be called {expected!r}, not {path.name!r}")
         declared = record.get("@context")
         if not isinstance(declared, str) or not declared.endswith("ledger-context.jsonld"):
             problems.append(f"@context must name the ledger context, found {declared!r}")
@@ -455,7 +522,7 @@ def index_document(root, *, context_url=None):
             record = json.loads(path.read_text())
         except json.JSONDecodeError:
             continue
-        if record.get("event") != "accepted":
+        if record.get("ledgerEvent") != "accepted":
             continue
         entry = {
             "@type": "ScholarlyArticle",

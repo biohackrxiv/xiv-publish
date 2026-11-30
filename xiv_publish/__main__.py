@@ -814,6 +814,74 @@ def cmd_ledger_append(args):
     return 0
 
 
+def cmd_ledger_import(args):
+    """Write a record from JSON that somebody else gathered.
+
+    The migration of the OSF-era publications needs to create a hundred and seventy
+    records whose metadata comes from bhxiv-index and whose bytes come from OSF.  It
+    does not need, and must not have, its own idea of what a record looks like: it
+    builds the fields, and this writes them with the same naming, lint and commit as
+    everything else.  `--dry-run` prints the record it would write.
+    """
+    try:
+        given = json.loads(Path(args.from_json).read_text() if args.from_json != "-"
+                           else sys.stdin.read())
+    except (OSError, json.JSONDecodeError) as error:
+        print(f"cannot read the record: {error}", file=sys.stderr)
+        return 2
+    if isinstance(given, list):
+        print("expected one record, not a list", file=sys.stderr)
+        return 2
+
+    review = dict(given)
+    review.setdefault("status", "accepted")
+    # `identifier' is what a record calls its DOI; record_for speaks of a review's doi.
+    review.setdefault("doi", given.get("identifier"))
+    # The record's field names and a review's differ; map the ones a caller supplies.
+    if given.get("pdfSha256") and not review.get("pdf_sha256"):
+        review["pdf_sha256"] = given["pdfSha256"]
+    if given.get("source") and not review.get("submitted_url"):
+        review["submitted_url"] = given["source"]
+    # A migrated publication has a date, not a time.  Midday UTC of that date is the
+    # honest reading; a record without a timezone is refused by the lint, and rightly.
+    accepted = str(given.get("dateAccepted") or review.get("accepted_at") or "")
+    if len(accepted) == 10:
+        review["accepted_at"] = accepted + "T00:00:00+00:00"
+    try:
+        record = ledger.record_for(
+            review,
+            event=given.pop("ledgerEvent", "accepted"),
+            note=given.get("description") if args.note_from_description else None,
+            accepted_at=review.get("accepted_at") or given.get("dateAccepted"),
+            context_url=args.context_url)
+    except ledger.LedgerError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    # Fields the caller may set that record_for does not build: the meeting, and the
+    # concept DOI when the record is a version.
+    if given.get("event"):
+        record["event"] = given["event"]
+    if given.get("isVersionOf"):
+        record["isVersionOf"] = given["isVersionOf"]
+
+    if args.dry_run:
+        json.dump(record, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    try:
+        message = args.message or (
+            f"Import {record['identifier']}: {record['title']}")
+        result = ledger.write(args.ledger, record, commit_message=message, push=args.push)
+    except ledger.LedgerError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    result["record"] = record
+    json.dump(result, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
 def cmd_ledger_verify(args):
     failures = ledger.verify(args.ledger)
     files, strangers = ledger.record_files(args.ledger)
@@ -964,6 +1032,20 @@ def main(argv=None):
     append_cmd.add_argument("--dry-run", action="store_true", help="print the record, write nothing")
     append_cmd.add_argument("--store")
     append_cmd.set_defaults(func=cmd_ledger_append)
+
+    import_cmd = ledger_sub.add_parser(
+        "import", help="write one record from JSON gathered elsewhere")
+    import_cmd.add_argument("--from-json", required=True, metavar="FILE|-",
+                            help="the record's fields; - for stdin")
+    import_cmd.add_argument("--ledger", required=True)
+    import_cmd.add_argument("--message", help="commit message (default: Import <doi>: <title>)")
+    import_cmd.add_argument("--note-from-description", action="store_true",
+                            help="use `description' as the withdrawal note, when the "
+                                 "record is a withdrawal")
+    import_cmd.add_argument("--context-url")
+    import_cmd.add_argument("--push", action="store_true")
+    import_cmd.add_argument("--dry-run", action="store_true")
+    import_cmd.set_defaults(func=cmd_ledger_import)
 
     verify_cmd = ledger_sub.add_parser("verify", help="read every record back and check it")
     verify_cmd.add_argument("ledger")

@@ -32,7 +32,7 @@ class RecordTest(unittest.TestCase):
         self.assertEqual(record["identifier"], "10.5281/zenodo.24497647")
         self.assertEqual(record["@id"], "https://doi.org/10.5281/zenodo.24497647")
         self.assertEqual(record["isVersionOf"], "https://doi.org/10.5281/zenodo.24466632")
-        self.assertEqual(record["event"], "accepted")
+        self.assertEqual(record["ledgerEvent"], "accepted")
         self.assertEqual(record["publisher"], "BioHackrXiv")
         self.assertEqual(record["dateAccepted"], "2026-11-28T09:00:24+00:00")
 
@@ -53,6 +53,13 @@ class RecordTest(unittest.TestCase):
         for absent in ("authors", "abstract", "license", "files", "publication_date"):
             self.assertNotIn(absent, record)
 
+    def test_the_meeting_is_carried_when_it_is_known(self):
+        # event is the BioHackathon, ledgerEvent is the state: two different things.
+        record = ledger.record_for(review(event="Fukuoka2019"))
+        self.assertEqual(record["event"], "Fukuoka2019")
+        self.assertEqual(record["ledgerEvent"], "accepted")
+        self.assertEqual(ledger.lint(record), [])
+
     def test_a_rejected_review_is_not_accepted_into_the_ledger(self):
         with self.assertRaises(ledger.LedgerError):
             ledger.record_for(review(status="rejected"))
@@ -60,26 +67,39 @@ class RecordTest(unittest.TestCase):
     def test_withdrawal_keeps_the_acceptance_and_adds_the_date(self):
         record = ledger.record_for(review(), event="withdrawn",
                                    note="Accepted in error.", accepted_at="2026-11-20T10:00:00+00:00")
-        self.assertEqual(record["event"], "withdrawn")
+        self.assertEqual(record["ledgerEvent"], "withdrawn")
         self.assertEqual(record["dateAccepted"], "2026-11-20T10:00:00+00:00")
         self.assertTrue(record["dateWithdrawn"].startswith("20"))
         self.assertEqual(record["description"], "Accepted in error.")
 
 
 class PathTest(unittest.TestCase):
-    def test_one_file_per_version_with_the_slash_flattened(self):
-        path = ledger.path_for("10.5281/zenodo.24497647", "/ledger")
-        self.assertEqual(path, Path("/ledger/papers/10.5281_zenodo.24497647.jsonld"),
-                         "the extension should say JSON-LD, not JSON")
+    def test_the_name_leads_with_the_acceptance_date(self):
+        path = ledger.path_for("10.5281/zenodo.24629504",
+                               "2026-11-29T15:02:15+00:00", "/ledger")
+        self.assertEqual(
+            path,
+            Path("/ledger/papers/bhxiv-20261129-doi_10.5281_zenodo.24629504.jsonld"))
+
+    def test_the_name_is_a_function_of_the_record_and_reads_back(self):
+        # verify derives the DOI and the date from the name; if the name were not a
+        # function of the record there would be nothing to check.
+        doi, accepted = "10.5281/zenodo.24629504", "2026-11-29T15:02:15+00:00"
+        name = ledger.record_filename(doi, accepted)
+        self.assertEqual(ledger.doi_and_date_from_filename(name), (doi, "20261129"))
 
     def test_two_versions_of_one_paper_are_two_files(self):
-        first = ledger.path_for("10.5281/zenodo.1", "/ledger")
-        second = ledger.path_for("10.5281/zenodo.2", "/ledger")
+        first = ledger.path_for("10.5281/zenodo.1", "2026-11-29T00:00:00+00:00", "/l")
+        second = ledger.path_for("10.5281/zenodo.2", "2026-11-29T00:00:00+00:00", "/l")
         self.assertNotEqual(first, second, "a new version needs its own acceptance")
+
+    def test_a_record_without_a_date_cannot_be_named(self):
+        with self.assertRaises(ledger.LedgerError):
+            ledger.record_filename("10.5281/zenodo.1", None)
 
     def test_something_that_is_not_a_doi_is_refused(self):
         with self.assertRaises(ledger.LedgerError):
-            ledger.path_for("not-a-doi", "/ledger")
+            ledger.path_for("not-a-doi", "2026-11-29T00:00:00+00:00", "/ledger")
 
 
 class LintTest(unittest.TestCase):
@@ -115,8 +135,8 @@ class LintTest(unittest.TestCase):
 
     def test_an_unknown_event_is_refused(self):
         record = ledger.record_for(review())
-        record["event"] = "maybe"
-        self.assertTrue(any("event" in p for p in ledger.lint(record)))
+        record["ledgerEvent"] = "maybe"
+        self.assertTrue(any("ledgerEvent" in p for p in ledger.lint(record)))
 
 
 class WriteAndVerifyTest(unittest.TestCase):
@@ -160,11 +180,11 @@ class WriteAndVerifyTest(unittest.TestCase):
 
             # A file whose name and identifier disagree is what a hand-edited ledger
             # looks like.
-            bad = Path(root) / "papers" / "10.5281_zenodo.111.jsonld"
+            bad = Path(root) / "papers" / "bhxiv-20261129-doi_10.5281_zenodo.111.jsonld"
             bad.write_text(json.dumps(ledger.record_for(review())))
             failures = ledger.verify(root)
             self.assertEqual(len(failures), 1)
-            self.assertIn("does not match the file name", " ".join(failures[0][1]))
+            self.assertIn("should be called", " ".join(failures[0][1]))
 
     def test_a_withdrawal_rewrites_the_one_file_for_that_paper(self):
         with tempfile.TemporaryDirectory() as root:
@@ -173,7 +193,7 @@ class WriteAndVerifyTest(unittest.TestCase):
             files = list((Path(root) / "papers").glob("*.jsonld"))
             self.assertEqual(len(files), 1, "a withdrawal is a new state, not a second file")
             record = json.loads(Path(result["path"]).read_text())
-            self.assertEqual(record["event"], "withdrawn")
+            self.assertEqual(record["ledgerEvent"], "withdrawn")
 
 
 class IndexLintTest(unittest.TestCase):
@@ -231,6 +251,37 @@ class IndexLintTest(unittest.TestCase):
             self.assertTrue(failures[0][0].endswith("index.json"))
 
 
+class FilenameAgreementTest(unittest.TestCase):
+    def test_a_name_whose_date_disagrees_with_the_record_is_caught(self):
+        with tempfile.TemporaryDirectory() as root:
+            ledger.write(root, ledger.record_for(review()))
+            (path,) = (Path(root) / "papers").glob("*.jsonld")
+            path.rename(path.with_name(path.name.replace("2026", "2025")))
+            problems = ledger.verify(root)
+            self.assertEqual(len(problems), 1)
+            self.assertIn("should be called", " ".join(problems[0][1]))
+
+    def test_a_name_that_is_not_the_convention_is_caught(self):
+        with tempfile.TemporaryDirectory() as root:
+            ledger.write(root, ledger.record_for(review()))
+            (path,) = (Path(root) / "papers").glob("*.jsonld")
+            path.rename(path.with_name("10.5281_zenodo.24497647.jsonld"))
+            failures = ledger.verify(root)
+            self.assertEqual(len(failures), 1)
+            self.assertIn("should be called", " ".join(failures[0][1]))
+
+    def test_an_osf_doi_with_two_slashes_names_and_verifies(self):
+        # 10.37044/osf.io/ghzcx flattens to 10.37044_osf.io_ghzcx, which no parsing can
+        # turn back into a DOI; the name is derived from the record instead.
+        osf = review(doi="10.37044/osf.io/ghzcx", concept_doi=None,
+                     pdf_sha256="b" * 64)
+        with tempfile.TemporaryDirectory() as root:
+            result = ledger.write(root, ledger.record_for(osf))
+            self.assertTrue(result["path"].endswith(
+                "bhxiv-20261128-doi_10.37044_osf.io_ghzcx.jsonld"), result["path"])
+            self.assertEqual(ledger.verify(root), [])
+
+
 class ExtensionTest(unittest.TestCase):
     def test_a_record_with_the_wrong_extension_is_reported_not_skipped(self):
         # A silently ignored file is how a renamed extension becomes an empty index.
@@ -242,13 +293,17 @@ class ExtensionTest(unittest.TestCase):
             self.assertEqual(len(failures), 1)
             self.assertIn("not a record file", " ".join(failures[0][1]))
 
-    def test_records_written_with_the_old_extension_still_verify(self):
+    def test_a_record_still_written_as_json_is_read_and_told_to_rename(self):
+        # Reading both extensions keeps an old repository legible; the name check then
+        # says the file should be .jsonld, which is a migration nudge rather than a
+        # silent acceptance of two conventions in one directory.
         with tempfile.TemporaryDirectory() as root:
             ledger.write(root, ledger.record_for(review()))
-            old = Path(root) / "papers" / "10.5281_zenodo.24497647.json"
-            new = Path(root) / "papers" / "10.5281_zenodo.24497647.jsonld"
-            new.rename(old)
-            self.assertEqual(ledger.verify(root), [])
+            new = next((Path(root) / "papers").glob("*.jsonld"))
+            new.rename(new.with_suffix(".json"))
+            failures = ledger.verify(root)
+            self.assertEqual(len(failures), 1)
+            self.assertIn("should be called", " ".join(failures[0][1]))
 
 
 class IndexTest(unittest.TestCase):
