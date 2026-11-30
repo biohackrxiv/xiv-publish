@@ -27,6 +27,12 @@ USER_AGENT = "xiv-publish/1 (https://biohackrxiv.org)"
 REFRESH_DAYS = 7
 SELECTABLE_YEARS = 3
 
+# A submission always names a meeting; when the right one is not in the list (a new
+# hackathon, or a paper that belongs to none) this is what it says.  A sentinel rather
+# than an empty field, because "no meeting" and "nobody filled this in" must not look
+# the same in the ledger or in the board's mail.
+UNKNOWN = "unknown"
+
 
 class MeetingError(RuntimeError):
     """The list could not be fetched or understood."""
