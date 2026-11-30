@@ -46,10 +46,15 @@ digraph bhxiv {
 
     /* ------------------------------------------------------------------ tool */
     deposit  [label="deposit\ncreate · new version ·\nnothing (same sha256)", fillcolor="#e8f4fd"];
-    request  [label="review request mail\nthe editor link is a token", fillcolor="#e8f4fd"];
+    request  [label="review request mail\nthe editor link is a token\n+ a one-click spam link", fillcolor="#e8f4fd"];
+    receipt  [label="receipt mail\n\"in review\"", fillcolor="#e8f4fd"];
+    spam     [label="rejected as spam\nsilently: no mail at all", fillcolor="#fdecea"];
     decide   [label="record the decision\nonce, changeable for 7 days", shape=parallelogram, fillcolor="#fff8e1"];
     notify   [label="decision mail\nto board and submitter", fillcolor="#e8f4fd"];
     record   [label="write papers/<doi>.jsonld\nand commit", fillcolor="#e8f4fd"];
+    meetings [label="meetings cache\nthe BioHackathon list, from\nbhxiv-index _data/meetings.yml,\nrefreshed weekly (org_date + updated_at)",
+              shape=cylinder, fillcolor="#eceff1"];
+    backfill [label="backfill / adopt\nfill a version from its record", fillcolor="#fdecea"];
     audit    [label="audit: for each version —\nrecord exists? bytes match\nthe digest? the PDF prints\nthe concept DOI?", fillcolor="#fdecea"];
     reconcile[label="reconcile: retire the ghosts\nand withdraw them from the ledger", fillcolor="#fdecea"];
 
@@ -71,10 +76,14 @@ digraph bhxiv {
     deposit -> zenodo  [penwidth=2];
     deposit -> store   [penwidth=2, label="  recid · DOI · sha256\n  authors · abstract"];
 
-    preview -> request [penwidth=2, label="  Submit to BioHackrXiv\n  (a second decision)"];
+    meetings -> preview [penwidth=2, style=dashed, label="  the dropdown"];
+    preview -> request [penwidth=2, label="  Submit to BioHackrXiv\n  with the submitter's address\n  and the meeting"];
     request -> board   [penwidth=2];
+    request -> receipt [penwidth=2, style=dashed];
+    receipt -> store   [penwidth=2, style=dashed, label="  the address: here\n  and nowhere else"];
     request -> store   [penwidth=2, style=dashed, label="  mints the token\n  before it is sent"];
     board   -> editor  [penwidth=2, label="  follows the link"];
+    board   -> spam    [penwidth=2, style=dashed, label="  or closes it\n  in one click"];
     editor  -> decide  [penwidth=2];
     decide  -> store   [penwidth=2];
     decide  -> notify  [penwidth=2];
@@ -94,6 +103,9 @@ digraph bhxiv {
     reconcile -> store  [style=dashed, label="  retired: no duplicate check,\n  no new version built on it"];
     reconcile -> ledger [style=dashed, label="  withdrawn record,\n  keeping dateAccepted"];
     decide    -> record [style=dashed, label="  reject after an\n  acceptance: withdraw"];
+    spam      -> store  [style=dashed, label="  spam: no review, no mail,\n  never in the ledger"];
+    backfill  -> zenodo [style=dashed, dir=back, label="  creators · description"];
+    backfill  -> store  [style=dashed, label="  into a version that\n  lacks them"];
     deposit   -> store  [style=dashed, label="  if the write failed:\n  adopt <recid>", constraint=false];
 
     /* ------------------------------------------------------------ the boundary */

@@ -32,6 +32,8 @@ digraph review {
                fillcolor="#fdecea", penwidth=2];
     withdrawn [label="WITHDRAWN\nkeeps dateAccepted,\nsays why", style="rounded,filled,bold",
                fillcolor="#eceff1", penwidth=2];
+    spam      [label="SPAM\nclosed in one click,\nnobody written to", style="rounded,filled,bold",
+               fillcolor="#eceff1", penwidth=2];
     retired   [label="RETIRED\nZenodo answers 410", shape=note, fillcolor="#eceff1"];
 
     /* what the system does at each transition */
@@ -47,6 +49,7 @@ digraph review {
     /* the first decision */
     pending -> accepted [penwidth=2, label="  Accept"];
     pending -> rejected [penwidth=2, label="  Reject"];
+    pending -> spam     [penwidth=2, style=dashed, label="  one click in the mail:\n  no mail to the submitter"];
 
     /* a decision can be changed, for a while -- drawn as one edge both ways, because
        two edges between the same pair of nodes put their labels on top of each other */
@@ -61,6 +64,7 @@ digraph review {
     rejected -> mail_dec [penwidth=2, style=dashed];
     accepted -> mail_dec [penwidth=2, style=dashed];
     withdrawn -> ledger_out [style=dashed];
+    spam -> mail_dec [style=invis];
 
     /* a record that stops existing */
     deposited -> retired [style=dashed, label=" (410)"];

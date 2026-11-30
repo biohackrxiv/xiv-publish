@@ -5,14 +5,18 @@ publications. It is written for biohackrxiv.org; the same machinery is meant to
 be generalisable to other publishing systems, so the BioHackrXiv-specific parts
 should stay in configuration and templates rather than in the core.
 
-**Status: the deposit path, the review flow and the ledger work; the index and the
-OAI feed do not exist yet.**  Implemented in `xiv_publish/`: read a paper, decide
+**Status: the deposit path, the review flow, the OSF migration and the ledger work; the
+index and the OAI feed do not exist yet.**  Implemented in `xiv_publish/`: read a paper, decide
 from a local database whether it is new, render its concept DOI into the PDF, upload
 the PDF and its sources, publish, and refuse to deposit a PDF that has not changed;
-mint an editor's token and ask the board to review it; record a decision once or
-change it within seven days; mail both; write one JSON-LD record per acceptance into
-the ledger repository and push it; and repair the versions whose Zenodo records have
-been deleted.  Not implemented: the `/oai` feed for Europe PMC, the index update as a
+mint an editor's token, ask the board to review it and tell the submitter it is in
+review; record a decision once or change it within seven days, with the verdict going to
+each party in its own words and never to both at once; close junk in one click without
+telling anybody; cache the BioHackathon list weekly so a form can offer it; write one
+JSON-LD record per acceptance into the ledger repository and push it; migrate the
+OSF-era publications with their PDFs checked against their posts; and repair the
+versions whose Zenodo records have been deleted, or whose authors and abstract the
+store never learned.  Not implemented: the `/oai` feed for Europe PMC, the index update as a
 transactional outbox, and the Europe PMC application.  The rest of this file records what
 the system is for and what the existing pieces already do, so that the design
 starts from the code we have rather than from a blank page.
@@ -183,13 +187,19 @@ $ xiv-publish --sandbox submit PAPER_DIR                 # sandbox.zenodo.org
 And the review half, which the service calls:
 
 ```
-$ xiv-publish review-request RECID --base-url URL        # mint the editor's link, mail it
-$ xiv-publish review-decide TOKEN accept --comment "…"   # record it, mail the decision
+$ xiv-publish review-request RECID --base-url URL \
+      --submitter ADDR --meeting TAG                     # the link, the address, the meeting
+$ xiv-publish review-decide TOKEN accept --comment "…"   # record it; both parties are told
 $ xiv-publish review-decide TOKEN accept --replace …     # change an earlier verdict (7 days)
+$ xiv-publish review-mark-spam TOKEN                     # close it, write to nobody
+$ xiv-publish meetings [--all|--refresh]                  # the BioHackathon list, cached weekly
 $ xiv-publish ledger append TOKEN --ledger REPO --push   # (re)write the ledger record
+$ xiv-publish ledger import --from-json FILE --ledger REPO  # write one gathered elsewhere
 $ xiv-publish audit [--record-sha256]                    # does the record say what we think?
 $ xiv-publish reconcile --ledger REPO --push             # retire records Zenodo has deleted
+$ xiv-publish backfill [--recid N]                       # authors + abstract from the record
 $ xiv-publish adopt RECID --repo-url URL                 # repair a deposit the store missed
+$ xiv-publish retag --from-paper DIR                     # the meeting into the deposit keywords
 ```
 
 ### What a deposit contains
@@ -329,15 +339,35 @@ again.
   edit metadata, open a version, publish, delete, and reserve DOIs.  The token
   comes from `$ZENODO_TOKEN` and never from an argument — a command line is
   visible in `ps` to every user on the box.
-* `xiv_publish/store.py` is the submissions database described above.
+* `xiv_publish/store.py` is the submissions database described above: papers,
+  versions, reviews (token, submitter, meeting), every decision ever taken on a
+  review, and the cached BioHackathon list.
+* `xiv_publish/meetings.py` fetches bhxiv-index's `_data/meetings.yml` and keeps it
+  in the database, refreshed weekly, with the meeting's date and the time each entry
+  was fetched.  A submission may only name one from the last three years, or the
+  sentinel `unknown` — never free text, which would be a typo nobody could match.
+* `xiv_publish/notices.py` is the wording of the four mails: the request to the
+  board (with a one-click spam link), the submitter's receipt, and the decision as
+  each party reads it.  Different audiences, different messages, never one message
+  with both on it.
+* `xiv_publish/ledger.py` writes the JSON-LD record of an acceptance and verifies a
+  ledger repository: one file per accepted version, named for its acceptance date and
+  DOI, with the vocabulary in a context the repository carries a copy of.
+* `xiv_publish/audit.py` reads a deposit back: does the record exist, are the bytes
+  the ones whose digest we hold, and does the PDF print the concept DOI we recorded.
+* `xiv_publish/mail.py` is the SMTP client — submission to the mail server on 587,
+  STARTTLS against a pinned certificate, and the relay that signs the message.
 * `xiv_publish/__main__.py` is the command line, and `bin/xiv-publish` is what a
   caller runs.
 
 ### Not done yet
 
-* **The reviewer.**  The proposal is that a submission emails a reviewer and
-  that their decision is recorded; nothing of that exists, and the store has no
-  column for it.
+* **The OAI-PMH feed and the index update**: the ledger's `index.json` is generated by
+  CI, and `bhxiv-index` does not read it yet.  The order is ledger → index → `/oai` →
+  Europe PMC, and only the first two exist.
+* **A queue for the decision mails**: a decision is recorded and then mailed in the same
+  request, so a mail server that is down means a decision that nobody was told about
+  until someone notices.  The outbox `doc/zenodo-git-flow.md` describes is not built.
 * **Authors with their own token.**  Today whoever can reach the preview service
   deposits into the account whose token the service runs with.  Letting authors
   deposit into their own account is an authentication problem (their token, or
