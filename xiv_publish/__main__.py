@@ -488,7 +488,9 @@ def cmd_review_request(args):
         # Kept as it is written now: the list is refreshed weekly and a meeting can be
         # renamed or dropped, but this submission chose this wording.
         chosen_title = entry.get("title")
-    if args.submitter or chosen:
+    # A dry run composes; it does not write.  The submitter's address and the meeting
+    # are part of the submission, so recording them is as much a change as the token.
+    if (args.submitter or chosen) and not args.dry_run:
         review = store.set_review_contact(review["token"],
                                           submitter_email=args.submitter,
                                           meeting=chosen,
