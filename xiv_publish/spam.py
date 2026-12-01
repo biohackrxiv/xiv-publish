@@ -11,6 +11,11 @@ Two rules so far.
             the single most useful signal the journal has, and it is a `maybe` rather
             than a `yes` for exactly that reason.
 
+  orcid     one or more authors have no ORCID.  Not evidence of spam either, but an
+            ORCID is how this journal knows who a person is -- it is the key the author
+            list matches on -- so a paper whose authors cannot be identified is worth a
+            reviewer's glance before it is published.
+
   event     the manuscript's own `event:' and the BioHackathon the submitter chose
             disagree.  This is the rule that catches a paper filed against the wrong
             meeting, deliberately or not.
@@ -38,6 +43,7 @@ import re
 YES, NO, MAYBE = "yes", "no", "maybe"
 
 REASON_AUTHORS = "authors"
+REASON_ORCID = "orcid"
 REASON_EVENT = "event"
 
 # Words that appear in nearly every meeting title, so sharing one proves nothing.
@@ -144,6 +150,12 @@ def assess(store, review, *, manuscript=None):
         reasons.append({"code": REASON_AUTHORS,
                         "text": "all authors unknown to the journal"
                                 + (f" ({', '.join(names)}…)" if names else "")})
+
+    without_orcid = [str(name) for name in (review.get("authors_without_orcid") or [])]
+    if entries and without_orcid:
+        shown = ", ".join(without_orcid[:4]) + ("…" if len(without_orcid) > 4 else "")
+        reasons.append({"code": REASON_ORCID,
+                        "text": f"author(s) without an ORCID: {shown}"})
 
     meeting = store.meeting(review.get("meeting") or "") if review.get("meeting") else None
     if meeting:

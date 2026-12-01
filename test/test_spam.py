@@ -62,6 +62,33 @@ class AuthorsRuleTest(unittest.TestCase):
         self.assertEqual(verdict, spam.NO)
 
 
+class OrcidRuleTest(unittest.TestCase):
+    def setUp(self):
+        self.store = make_store()
+
+    def test_an_author_without_an_orcid_is_a_maybe(self):
+        verdict, reasons = spam.assess(self.store, {
+            "authors": ["Mungall, Chris"],
+            "authors_without_orcid": ["Mungall, Chris"]})
+        self.assertEqual(verdict, spam.MAYBE)
+        self.assertEqual([r["code"] for r in reasons], [spam.REASON_ORCID])
+        self.assertIn("Mungall, Chris", reasons[0]["text"])
+
+    def test_a_complete_author_list_raises_nothing(self):
+        verdict, reasons = spam.assess(self.store, {
+            "authors": ["Mungall, Chris"], "authors_without_orcid": []})
+        self.assertEqual(verdict, spam.NO)
+        self.assertEqual(reasons, [])
+
+    def test_each_missing_orcid_and_each_rule_is_its_own_reason(self):
+        verdict, reasons = spam.assess(self.store, {
+            "authors": ["Nobody Atall"], "authors_without_orcid": ["Nobody Atall"],
+            "event": "Fukuoka2019", "meeting": "BH26JP"})
+        self.assertEqual(verdict, spam.MAYBE)
+        self.assertEqual(sorted(r["code"] for r in reasons),
+                         sorted([spam.REASON_AUTHORS, spam.REASON_ORCID, spam.REASON_EVENT]))
+
+
 class EventRuleTest(unittest.TestCase):
     def setUp(self):
         self.store = make_store()
