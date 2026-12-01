@@ -136,6 +136,18 @@ class SubmitterTest(unittest.TestCase):
         self.assertNotIn("Submitter:", body)
         self.assertNotIn("Meeting:", body)
 
+    def test_authors_without_an_orcid_are_named_for_the_reviewer(self):
+        _, body, _ = notices.review_request(
+            review(authors=["Mungall, Chris", "Nobody Atall"],
+                   authors_without_orcid=["Nobody Atall"]), "http://bosa:9292")
+        self.assertIn("No ORCID:", body)
+        self.assertIn("Nobody Atall", body)
+
+    def test_a_complete_author_list_says_nothing(self):
+        _, body, _ = notices.review_request(review(authors_without_orcid=[]),
+                                            "http://bosa:9292")
+        self.assertNotIn("No ORCID:", body)
+
     def test_an_unknown_meeting_is_spelled_out_rather_than_looking_like_a_tag(self):
         _, body, _ = notices.review_request(review(meeting="unknown"), "http://bosa:9292")
         self.assertIn("unknown (not in the list of BioHackathons)", body)

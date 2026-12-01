@@ -120,9 +120,11 @@ class FirstSubmissionTest(unittest.TestCase):
         self.assertEqual(paper["concept_doi"], "10.5281/zenodo.99")
         version = store.latest_version(paper["id"], live_only=False)
         self.assertEqual(version["recid"], 100)
-        self.assertEqual(json.loads(version["authors"]),
+        self.assertEqual([a["name"] for a in json.loads(version["authors"])],
                          ["Lovelace, Ada", "Turing, Alan"],
                          "the review mail names the authors, so they are stored with the version")
+        self.assertEqual([a["orcid"] for a in json.loads(version["authors"])], [None, None],
+                         "and their ORCIDs, so a reviewer can see which are missing")
         self.assertIn("First time", version["abstract"])
 
     def test_the_concept_doi_is_printed_only_after_the_draft_reserved_it(self):

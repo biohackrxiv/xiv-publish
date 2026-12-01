@@ -123,6 +123,10 @@ def review_request(review, base_url):
         rows.append(f"  {'Submitter:':<12} {review['submitter_email']}")
     if meeting_line(review):
         rows.append(f"  {'Meeting:':<12} {meeting_line(review)}")
+    missing_orcid = review.get("authors_without_orcid") or []
+    if missing_orcid:
+        shown = ", ".join(missing_orcid[:6]) + ("…" if len(missing_orcid) > 6 else "")
+        rows.append(f"  {'No ORCID:':<12} {shown}")
     if review.get("spam"):
         rows.extend(spam_lines(review))
 

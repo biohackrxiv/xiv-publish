@@ -307,7 +307,9 @@ def cmd_submit(args):
                              pdf_bytes=pdf.stat().st_size,
                              files=[key for _, key in files],
                              submitted_from=submitted_from,
-                             authors=[creator["name"] for creator in metadata["creators"]],
+                             authors=[{"name": creator["name"],
+                                       "orcid": creator.get("orcid")}
+                                      for creator in metadata["creators"]],
                              abstract=excerpt["excerpt"],
                              abstract_lines=excerpt["lines"],
                              abstract_truncated=excerpt["truncated"],
@@ -760,7 +762,8 @@ def cmd_adopt(args):
         store.record_version(row["id"], recid=args.recid, doi=doi, pdf_sha256=sha256,
                              pdf_bytes=pdf_path.stat().st_size,
                              submitted_from=args.repo_url or f"zenodo:{args.recid}",
-                             authors=[c.get("name") for c in (metadata.get("creators") or [])
+                             authors=[{"name": c.get("name"), "orcid": c.get("orcid")}
+                                      for c in (metadata.get("creators") or [])
                                       if c.get("name")],
                              abstract=(excerpt or {}).get("excerpt") or args.abstract,
                              abstract_lines=(excerpt or {}).get("lines"),

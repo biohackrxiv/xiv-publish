@@ -868,8 +868,18 @@ class Store:
             out["submitted_at"] = version["submitted_at"]
             out["pdf_sha256"] = version["pdf_sha256"]
             stored_authors = json.loads(version["authors"]) if version["authors"] else []
-            out["authors"] = stored_authors
+            # Names for the prose of a mail, the detail for everything else: a stored
+            # author may be a plain name (rows written before ORCIDs were kept) or a
+            # mapping with one.
             out["authors_detail"] = stored_authors
+            out["authors"] = [
+                a.get("name") if isinstance(a, dict) else str(a) for a in stored_authors]
+            # The ones with no ORCID: a reviewer can ask for them, and they can be added
+            # to the record before publication.
+            out["authors_without_orcid"] = [
+                (a.get("name") if isinstance(a, dict) else str(a))
+                for a in stored_authors
+                if not (isinstance(a, dict) and (a.get("orcid") or "").strip())]
             out["event"] = version["event"] if "event" in version.keys() else None
             out["abstract"] = version["abstract"]
             out["abstract_lines"] = version["abstract_lines"]
