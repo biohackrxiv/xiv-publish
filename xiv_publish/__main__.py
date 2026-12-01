@@ -461,6 +461,24 @@ def cmd_authors(args):
     return 0 if store.authors_count() else 1
 
 
+def cmd_aliases(args):
+    """Every written form of a meeting, and the proposals waiting to go upstream.
+
+    `--resolved` is what the alias table holds, derived from bhxiv-index's meetings.yml.
+    `--proposed` is what manuscripts have said and the list does not carry yet: those
+    belong in a pull request against that file, not in this database.
+    """
+    store = Store(args.store, sandbox=args.sandbox)
+    if args.proposed:
+        json.dump({"proposed": store.meeting_alias_proposals()}, sys.stdout, indent=2)
+    else:
+        rows = [dict(row) for row in store.db.execute(
+            "SELECT alias, tag, source FROM meeting_aliases ORDER BY tag, source, alias")]
+        json.dump({"resolved": rows}, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
 def cmd_meetings(args):
     """The BioHackathon list: cached from bhxiv-index, refreshed weekly.
 
@@ -531,6 +549,11 @@ def cmd_review_request(args):
     data["spam"] = verdict
     data["spam_reasons"] = reasons
     if not args.dry_run:
+        # A spelling the list does not carry is worth proposing to it, not storing as a
+        # private truth: the list is what says which meeting is which.
+        said = str(data.get("event") or "").strip()
+        if said and chosen != meetings.UNKNOWN and not store.meeting_alias(said):
+            store.propose_meeting_alias(said, chosen)
         review = store.set_review_spam(review["token"], verdict, reasons)
         data = store.to_json(review)
         data["deposit_action"] = args.deposit_action
@@ -1337,6 +1360,13 @@ def main(argv=None):
     authors_cmd.add_argument("--source", help="fetch the list from here instead")
     authors_cmd.add_argument("--store")
     authors_cmd.set_defaults(func=cmd_authors)
+
+    aliases_cmd = commands.add_parser(
+        "aliases", help="the written forms of a meeting, and proposals for the list")
+    aliases_cmd.add_argument("--proposed", action="store_true",
+                             help="spellings the list does not carry yet")
+    aliases_cmd.add_argument("--store")
+    aliases_cmd.set_defaults(func=cmd_aliases)
 
     meetings_cmd = commands.add_parser(
         "meetings", help="the BioHackathon list, cached from bhxiv-index")

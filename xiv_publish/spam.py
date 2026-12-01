@@ -73,7 +73,25 @@ def manuscript_year(manuscript):
     return None
 
 
-def events_agree(manuscript, meeting):
+def resolve_event(store, manuscript):
+    """The meeting tag a manuscript's own words name, through the list's aliases.
+
+    The list is the truth: `tag`, `title` and (when it carries them) `aliases`.  A
+    manuscript that says "DBCLS BioHackathon, Matsuyama, Japan, 2026" or `BH26JP` resolves
+    to `BH26JP`; one that says something the list has never heard of does not, and then
+    the comparison falls back to the year and the place.
+    """
+    for field in ("event", "biohackathon_name", "biohackathon_title"):
+        text = str(manuscript.get(field) or "").strip()
+        if not text:
+            continue
+        found = store.meeting_alias(text)
+        if found:
+            return found["tag"], f"{text!r} is {found['tag']} ({found['source']})"
+    return None, None
+
+
+def events_agree(manuscript, meeting, *, store=None):
     """Does the manuscript's own event name the meeting the submitter chose?
 
     Returns (agree, explanation).  `agree` is None when the manuscript says nothing about
@@ -83,6 +101,16 @@ def events_agree(manuscript, meeting):
                     ("event", "biohackathon_name", "biohackathon_location", "date"))
     if not said.strip():
         return None, "the manuscript names no event"
+
+    # An alias from the list settles it outright: two spellings of one meeting are not a
+    # disagreement, and a resolved tag that differs from the chosen one certainly is.
+    if store is not None:
+        resolved, how = resolve_event(store, manuscript)
+        if resolved:
+            if meeting.get("tag") and resolved != meeting["tag"]:
+                return False, (f"the manuscript names {resolved} ({how}), the submission "
+                               f"selected {meeting['tag']}")
+            return True, f"the manuscript names {resolved}, the same meeting"
 
     meeting_year = meeting.get("year")
     claimed = manuscript_year(manuscript)
@@ -121,7 +149,7 @@ def assess(store, review, *, manuscript=None):
     if meeting:
         manuscript_fields = {"event": review.get("event")}
         manuscript_fields.update(manuscript or {})
-        agree, explanation = events_agree(manuscript_fields, meeting)
+        agree, explanation = events_agree(manuscript_fields, meeting, store=store)
         if agree is False:
             reasons.append({"code": REASON_EVENT,
                             "text": f"manuscript and submission selection disagree: "

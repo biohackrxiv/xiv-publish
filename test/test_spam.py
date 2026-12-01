@@ -107,3 +107,47 @@ class BothRulesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AliasTest(unittest.TestCase):
+    """The list is truth: its tag, its title and any aliases it names are the spellings
+    that resolve.  Anything else is a proposal for the list, not a private truth."""
+
+    def setUp(self):
+        self.store = make_store()
+        self.store.replace_meeting_aliases([
+            (name_key("BH26JP"), "BH26JP", "BH26JP", "tag", "2026-12-01T00:00:00+00:00"),
+            (name_key("DBCLS BioHackathon, Matsuyama, Japan, 2026"), "BH26JP",
+             "DBCLS BioHackathon, Matsuyama, Japan, 2026", "title", "2026-12-01T00:00:00+00:00"),
+            (name_key("Matsuyama2026"), "BH26JP", "Matsuyama2026", "list-alias",
+             "2026-12-01T00:00:00+00:00"),
+        ])
+
+    def test_the_short_the_long_and_a_named_alias_all_resolve(self):
+        for written in ("BH26JP", "DBCLS BioHackathon, Matsuyama, Japan, 2026",
+                        "Matsuyama2026"):
+            self.assertEqual(self.store.meeting_for_alias(written)["tag"], "BH26JP", written)
+
+    def test_two_spellings_of_one_meeting_are_not_a_disagreement(self):
+        verdict, reasons = spam.assess(self.store, {
+            "authors": ["Mungall, Chris"],
+            "event": "DBCLS BioHackathon, Matsuyama, Japan, 2026", "meeting": "BH26JP"})
+        self.assertEqual(verdict, spam.NO, reasons)
+
+    def test_a_resolved_tag_that_differs_is_a_disagreement(self):
+        verdict, reasons = spam.assess(self.store, {
+            "authors": ["Mungall, Chris"], "event": "Matsuyama2026",
+            "meeting": "BioHackEU26"})
+        self.assertEqual(verdict, spam.MAYBE)
+        self.assertIn("the manuscript names BH26JP", reasons[0]["text"])
+
+    def test_a_spelling_the_list_lacks_is_proposed_to_it_not_stored_as_truth(self):
+        self.store.propose_meeting_alias("Fukuoka2019", "Japan2019")
+        proposed = self.store.meeting_alias_proposals()
+        self.assertEqual([p["alias"] for p in proposed], ["Fukuoka2019"])
+        self.assertIsNone(self.store.meeting_for_alias("Fukuoka2019"),
+                          "a proposal must not resolve until the list carries it")
+
+    def test_a_spelling_the_list_carries_is_not_proposed(self):
+        self.store.propose_meeting_alias("BH26JP", "BH26JP")
+        self.assertEqual(self.store.meeting_alias_proposals(), [])

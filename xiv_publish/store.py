@@ -120,6 +120,28 @@ CREATE TABLE IF NOT EXISTS authors (
 );
 CREATE INDEX IF NOT EXISTS authors_by_name ON authors(name_key);
 
+-- Every written form of a meeting, resolved to its tag.  The truth is
+-- bhxiv-index's _data/meetings.yml, which carries the tag and the long title (and, when
+-- it grows one, an `aliases:' list of the forms authors write).  This table is rebuilt
+-- from it on every refresh: it holds no knowledge of its own.
+CREATE TABLE IF NOT EXISTS meeting_aliases (
+    alias_key  TEXT PRIMARY KEY,   -- normalised: lowercased, alphanumerics only
+    tag        TEXT NOT NULL,
+    alias      TEXT NOT NULL,
+    source     TEXT NOT NULL,      -- 'tag' | 'title' | 'list-alias'
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS meeting_aliases_by_tag ON meeting_aliases(tag);
+
+-- Spellings the journal has seen in manuscripts but the list does not carry yet: a
+-- proposal for meetings.yml, never a substitute for it.
+CREATE TABLE IF NOT EXISTS meeting_alias_proposals (
+    alias_key  TEXT PRIMARY KEY,
+    tag        TEXT NOT NULL,
+    alias      TEXT NOT NULL,
+    first_seen TEXT NOT NULL
+);
+
 -- One row per review request.  The token is what an editor receives by mail, so
 -- it lives here and nowhere else: the mail is the only copy, and a token that
 -- named nothing in a database would be a link that cannot be honoured.
@@ -572,6 +594,41 @@ class Store:
         )
         self.db.commit()
         return len(rows)
+
+    def replace_meeting_aliases(self, rows, updated_at=None):
+        """Rebuild the alias table from the list.  It is derived, so it is replaced
+        wholesale: a spelling the list stops carrying stops resolving."""
+        stamp = updated_at or now()
+        self.db.execute("DELETE FROM meeting_aliases")
+        self.db.executemany(
+            "INSERT OR REPLACE INTO meeting_aliases (alias_key, tag, alias, source,"
+            " updated_at) VALUES (?, ?, ?, ?, ?)", rows)
+        self.db.commit()
+        return len(rows)
+
+    def meeting_for_alias(self, text):
+        """The tag a written form names, or None.  Long form, short form, alias."""
+        return self.meeting_alias(text)
+
+    def meeting_alias(self, text):
+        row = self.db.execute(
+            "SELECT * FROM meeting_aliases WHERE alias_key = ?",
+            (name_key(text),)).fetchone()
+        return dict(row) if row else None
+
+    def propose_meeting_alias(self, alias, tag):
+        """Remember a spelling the list does not carry, as a proposal for it."""
+        if not alias or not tag or self.meeting_alias(alias):
+            return
+        self.db.execute(
+            "INSERT OR IGNORE INTO meeting_alias_proposals (alias_key, tag, alias,"
+            " first_seen) VALUES (?, ?, ?, ?)", (name_key(alias), tag, alias, now()))
+        self.db.commit()
+
+    def meeting_alias_proposals(self):
+        rows = self.db.execute(
+            "SELECT * FROM meeting_alias_proposals ORDER BY tag, alias").fetchall()
+        return [dict(row) for row in rows]
 
     def meetings(self):
         rows = self.db.execute(

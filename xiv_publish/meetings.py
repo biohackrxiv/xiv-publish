@@ -21,6 +21,8 @@ import datetime
 import urllib.error
 import urllib.request
 
+from .store import name_key
+
 SOURCE = ("https://raw.githubusercontent.com/biohackrxiv/bhxiv-index/"
           "refs/heads/main/_data/meetings.yml")
 USER_AGENT = "xiv-publish/1 (https://biohackrxiv.org)"
@@ -69,9 +71,13 @@ def fetch(source=SOURCE, timeout=60):
             year = int(year) if year is not None else None
         except (TypeError, ValueError):
             year = None
+        aliases = entry.get("aliases") or []
+        if isinstance(aliases, str):
+            aliases = [aliases]
         rows.append({
             "tag": tag,
             "title": title,
+            "aliases": [str(a).strip() for a in aliases if str(a).strip()],
             "year": year,
             # The source has a year, not a day.  Storing a date anyway keeps the schema
             # honest about what the field means, and `year` keeps what was really said.
@@ -117,7 +123,17 @@ def refresh(store, *, force=False, source=SOURCE, now=None):
     stamp = (now or datetime.datetime.now(datetime.timezone.utc)).isoformat(
         timespec="seconds")
     count = store.replace_meetings(rows, updated_at=stamp)
-    return {"refreshed": True, "count": count, "updated_at": stamp}
+    # Every written form the list itself carries: the tag, the long title, and any
+    # `aliases:' it names.  Resolution then asks this table, never a guess.
+    aliases = []
+    for row in rows:
+        aliases.append((name_key(row["tag"]), row["tag"], row["tag"], "tag", stamp))
+        aliases.append((name_key(row["title"]), row["tag"], row["title"], "title", stamp))
+        for alias in row.get("aliases") or []:
+            aliases.append((name_key(alias), row["tag"], alias, "list-alias", stamp))
+    store.replace_meeting_aliases([a for a in aliases if a[0]], updated_at=stamp)
+    return {"refreshed": True, "count": count, "aliases": len(aliases),
+            "updated_at": stamp}
 
 
 def selectable(store, *, year=None, years=SELECTABLE_YEARS):
