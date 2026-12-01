@@ -25,6 +25,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -52,6 +53,9 @@ CREATE TABLE IF NOT EXISTS versions (
     pdf_bytes     INTEGER,
     files         TEXT,
     submitted_from TEXT,
+    -- The paper's own `event:` (Fukuoka2019, BioHackathon Europe 2022, …), kept so a
+    -- submission can be checked against the meeting the submitter chose.
+    event         TEXT,
     -- What the paper said at this version.  The editorial board's mail names the
     -- authors and quotes the abstract, and a mail has to be composable later --
     -- when a link is re-sent, or when the deposit's staging directory is long
@@ -104,6 +108,18 @@ CREATE TABLE IF NOT EXISTS meetings (
     updated_at TEXT NOT NULL
 );
 
+-- Every author the journal has published, from bhxiv-index's listAuthors.json: the
+-- truth list, cached so a submission does not wait on it.  Matched by ORCID when the
+-- manuscript gives one, by normalised name otherwise.
+CREATE TABLE IF NOT EXISTS authors (
+    orcid      TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    name_key   TEXT NOT NULL,
+    preprints  INTEGER,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS authors_by_name ON authors(name_key);
+
 -- One row per review request.  The token is what an editor receives by mail, so
 -- it lives here and nowhere else: the mail is the only copy, and a token that
 -- named nothing in a database would be a link that cannot be honoured.
@@ -123,6 +139,10 @@ CREATE TABLE IF NOT EXISTS reviews (
     -- The submitter's address, so a decision has somebody to go to.  It is kept here
     -- and nowhere else: not in the ledger, not on Zenodo.
     submitter_email TEXT,
+    -- A spam assessment, made when the paper was submitted to the journal: yes, no or
+    -- maybe, with the reasons as a JSON list of {code, text}.
+    spam         TEXT,
+    spam_reasons TEXT,
     -- The BioHackathon the paper belongs to, as chosen at submission: the tag the
     -- index keys on, and the title as the list spelled it that day.  The list is
     -- refreshed weekly, so a title looked up later could differ or be gone.
@@ -143,6 +163,24 @@ REDECIDE_DAYS = int(os.environ.get("BHXIV_REDECIDE_DAYS", "7"))
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+import unicodedata
+
+
+def name_key(name):
+    """A name reduced to its sorted words: "Chris Mungall" and "Mungall, Chris" agree.
+
+    Sorting is the point.  Zenodo writes creators as "Family, Given" and the journal's
+    author list writes them as "Given Family", so a key that keeps the order matches
+    nothing across the two.  Accents and case go too, because the same person appears as
+    "Núria" and "Nuria" in different records.
+    """
+    import unicodedata
+    text = unicodedata.normalize("NFKD", str(name or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    return " ".join(sorted(words))
 
 
 def paper_key(url, title):
@@ -228,6 +266,9 @@ class Store:
             ("versions", "retired_reason", "TEXT"),
             ("reviews", "submitter_email", "TEXT"),
             ("reviews", "meeting", "TEXT"),
+            ("versions", "event", "TEXT"),
+            ("reviews", "spam", "TEXT"),
+            ("reviews", "spam_reasons", "TEXT"),
             ("reviews", "meeting_title", "TEXT"),
         ):
             present = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
@@ -437,7 +478,7 @@ class Store:
             "SELECT * FROM versions WHERE recid = ?", (recid,)).fetchone())
 
     def set_version_metadata(self, version_id, *, authors=None, abstract=None,
-                             abstract_lines=None, abstract_truncated=None):
+                             abstract_lines=None, abstract_truncated=None, event=None):
         """Fill in what a version should have said, when it was recorded without it.
 
         Covers two holes: versions deposited before the store kept authors and the
@@ -447,11 +488,12 @@ class Store:
             "UPDATE versions SET authors = coalesce(?, authors),"
             " abstract = coalesce(?, abstract),"
             " abstract_lines = coalesce(?, abstract_lines),"
-            " abstract_truncated = coalesce(?, abstract_truncated) WHERE id = ?",
+            " abstract_truncated = coalesce(?, abstract_truncated),"
+            " event = coalesce(?, event) WHERE id = ?",
             (json.dumps(authors) if authors is not None else None, abstract,
              abstract_lines,
              None if abstract_truncated is None else int(bool(abstract_truncated)),
-             version_id))
+             event, version_id))
         self.db.commit()
         row = self.db.execute("SELECT * FROM versions WHERE id = ?", (version_id,)).fetchone()
         return dict(row) if row else None
@@ -471,6 +513,48 @@ class Store:
         """Every version, retired ones included: what `reconcile` walks."""
         rows = self.db.execute("SELECT * FROM versions ORDER BY id").fetchall()
         return [dict(row) for row in rows]
+
+    # -- the journal's authors ----------------------------------------------
+
+    def replace_authors(self, rows, updated_at=None):
+        """Replace the cached author list.  It is somebody else's truth, so it is
+        replaced rather than merged: an author who leaves the list should leave here."""
+        stamp = updated_at or now()
+        self.db.execute("DELETE FROM authors")
+        self.db.executemany(
+            "INSERT OR REPLACE INTO authors (orcid, name, name_key, preprints, updated_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            [(row.get("orcid"), row["name"], name_key(row["name"]),
+              row.get("preprints"), stamp) for row in rows])
+        self.db.commit()
+        return len(rows)
+
+    def authors_count(self):
+        return self.db.execute("SELECT count(*) AS n FROM authors").fetchone()["n"]
+
+    def authors_updated_at(self):
+        row = self.db.execute("SELECT max(updated_at) AS at FROM authors").fetchone()
+        return row["at"] if row and row["at"] else None
+
+    def known_author(self, name=None, orcid=None):
+        """The journal's record for this person, or None.
+
+        ORCID first: two people can share a name, and the same person can write their
+        name three ways.  A name is matched after normalisation (case and punctuation
+        removed) because "Núria Queralt-Rosinach" and "Nuria Queralt Rosinach" are one
+        person.
+        """
+        if orcid:
+            clean = str(orcid).strip().replace("https://orcid.org/", "")
+            row = self.db.execute("SELECT * FROM authors WHERE orcid = ?", (clean,)).fetchone()
+            if row:
+                return dict(row)
+        if name:
+            row = self.db.execute(
+                "SELECT * FROM authors WHERE name_key = ?", (name_key(name),)).fetchone()
+            if row:
+                return dict(row)
+        return None
 
     # -- meetings -----------------------------------------------------------
 
@@ -589,6 +673,17 @@ class Store:
         self.db.commit()
         return self.review(token)
 
+    def set_review_spam(self, token, verdict, reasons=None):
+        """Record a spam assessment: 'yes', 'no' or 'maybe', and why."""
+        current = self.review(token)
+        if current is None:
+            raise KeyError("no review with that token")
+        self.db.execute(
+            "UPDATE reviews SET spam = ?, spam_reasons = ? WHERE token = ?",
+            (verdict, json.dumps(reasons or []), token))
+        self.db.commit()
+        return self.review(token)
+
     def decide_review(self, token, decision, comment=None, *, replace=False):
         """Record an editorial decision, or replace the current one.
 
@@ -696,6 +791,8 @@ class Store:
         out["title"] = paper.get("title")
         out["submitter_email"] = review.get("submitter_email")
         out["meeting"] = review.get("meeting")
+        out["spam"] = review.get("spam")
+        out["spam_reasons"] = json.loads(review["spam_reasons"]) if review.get("spam_reasons") else []
         # The long form, as it was when the paper was submitted.  The cache is only a
         # fallback, for a review recorded before the title was stored.
         title = review.get("meeting_title")
@@ -713,7 +810,10 @@ class Store:
         if version:
             out["submitted_at"] = version["submitted_at"]
             out["pdf_sha256"] = version["pdf_sha256"]
-            out["authors"] = json.loads(version["authors"]) if version["authors"] else []
+            stored_authors = json.loads(version["authors"]) if version["authors"] else []
+            out["authors"] = stored_authors
+            out["authors_detail"] = stored_authors
+            out["event"] = version["event"] if "event" in version.keys() else None
             out["abstract"] = version["abstract"]
             out["abstract_lines"] = version["abstract_lines"]
             out["abstract_truncated"] = bool(version["abstract_truncated"])
@@ -787,18 +887,18 @@ class Store:
 
     def record_version(self, paper_id, *, recid, doi, pdf_sha256, pdf_bytes=None,
                        files=None, submitted_from=None, authors=None, abstract=None,
-                       abstract_lines=None, abstract_truncated=None):
+                       abstract_lines=None, abstract_truncated=None, event=None):
         """Add a submitted PDF.  Raises sqlite3.IntegrityError if it is a repeat."""
         self.db.execute(
             "INSERT INTO versions (paper_id, recid, doi, pdf_sha256, pdf_bytes, files,"
             " submitted_from, authors, abstract, abstract_lines, abstract_truncated,"
-            " submitted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " submitted_at, event) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (paper_id, recid, doi, pdf_sha256, pdf_bytes,
              json.dumps(files) if files is not None else None, submitted_from,
              json.dumps(authors) if authors is not None else None,
              abstract, abstract_lines,
              None if abstract_truncated is None else int(bool(abstract_truncated)),
-             now()),
+             now(), event),
         )
         self.db.commit()
         return self.version_with_sha(paper_id, pdf_sha256)

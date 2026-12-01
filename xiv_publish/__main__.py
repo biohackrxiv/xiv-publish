@@ -40,7 +40,7 @@ from .paper import (PaperError, abstract_excerpt, contribution_key, excerpt_from
                     zenodo_metadata)
 from .store import Store, candidate_keys, file_sha256, paper_key
 from . import mail as mail_transport
-from . import audit, ledger, meetings, notices
+from . import audit, authors as author_list, ledger, meetings, notices, spam
 from .zenodo import PRODUCTION, SANDBOX, Zenodo, ZenodoError, record_status
 
 
@@ -310,7 +310,10 @@ def cmd_submit(args):
                              authors=[creator["name"] for creator in metadata["creators"]],
                              abstract=excerpt["excerpt"],
                              abstract_lines=excerpt["lines"],
-                             abstract_truncated=excerpt["truncated"])
+                             abstract_truncated=excerpt["truncated"],
+                             # The paper's own word for the meeting: the spam check
+                             # compares it against the one the submitter picks.
+                             event=(str(paper.header.get("event") or "").strip() or None))
     except Exception as error:
         # The record is published by now and cannot be unpublished, but a deposit the
         # database does not know about is a paper nothing can happen to: no version,
@@ -447,6 +450,17 @@ def cmd_mail(args):
     return 1 if "error" in result else 0
 
 
+def cmd_authors(args):
+    """The journal's author list: cached from bhxiv-index, refreshed weekly."""
+    store = Store(args.store, sandbox=args.sandbox)
+    result = author_list.refresh(store, force=args.refresh,
+                                 source=args.source or author_list.SOURCE)
+    json.dump({"cache": result, "count": store.authors_count(),
+               "updated_at": store.authors_updated_at()}, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0 if store.authors_count() else 1
+
+
 def cmd_meetings(args):
     """The BioHackathon list: cached from bhxiv-index, refreshed weekly.
 
@@ -498,6 +512,28 @@ def cmd_review_request(args):
                                           meeting_title=chosen_title)
     data = store.to_json(review)
     data["deposit_action"] = args.deposit_action
+    # The meeting *this request* is for, not whatever the row held before: a dry run
+    # writes nothing, so the stored row may still name an earlier choice -- and the
+    # assessment and the mail must speak about the request being made.
+    data["meeting"] = chosen
+    data["meeting_title"] = chosen_title
+    # Assess it for spam: the author list (weekly), then the two rules.  A failure to
+    # fetch the list is not a reason to refuse a submission -- it is a reason to say the
+    # check could not be made, which is itself worth a reviewer's glance.
+    author_list.refresh(store)
+    verdict, reasons = spam.assess(store, data)
+    if not store.authors_count():
+        reasons = list(reasons) + [{"code": "authors",
+                                    "text": "the author list is unavailable, so authors "
+                                            "could not be checked"}]
+        verdict = spam.MAYBE if verdict == spam.NO else verdict
+    # The verdict travels with the message either way; a dry run simply does not keep it.
+    data["spam"] = verdict
+    data["spam_reasons"] = reasons
+    if not args.dry_run:
+        review = store.set_review_spam(review["token"], verdict, reasons)
+        data = store.to_json(review)
+        data["deposit_action"] = args.deposit_action
     url_path = f"/editor/{data['token']}/{data['doi']}"
     subject, body, editor_url = notices.review_request(data, args.base_url)
     # The board is asked; the submitter is not, until there is a decision.
@@ -904,7 +940,8 @@ def cmd_backfill(args):
             continue
         wants_authors = not version["authors"]
         wants_abstract = not version["abstract"]
-        if not (wants_authors or wants_abstract):
+        wants_event = not version.get("event")
+        if not (wants_authors or wants_abstract or wants_event):
             continue
         status, record = _zenodo_record(version["recid"], sandbox=args.sandbox)
         if status != 200:
@@ -914,6 +951,11 @@ def cmd_backfill(args):
         authors = [c.get("name") for c in (metadata.get("creators") or []) if c.get("name")]
         excerpt = excerpt_from_text(metadata.get("description") or "")
         entry = {"recid": version["recid"], "authors": wants_authors, "abstract": wants_abstract}
+        if wants_event:
+            keywords = [str(k) for k in (metadata.get("keywords") or [])]
+            store.set_version_metadata(version["id"],
+                                      event=keywords[-1] if keywords else None)
+            entry["event"] = bool(keywords)
         if not args.dry_run:
             store.set_version_metadata(
                 version["id"],
@@ -1287,6 +1329,14 @@ def main(argv=None):
     reconcile_cmd.add_argument("--push", action="store_true")
     reconcile_cmd.add_argument("--store")
     reconcile_cmd.set_defaults(func=cmd_reconcile)
+
+    authors_cmd = commands.add_parser(
+        "authors", help="the journal's author list, cached from bhxiv-index")
+    authors_cmd.add_argument("--refresh", action="store_true",
+                             help="refresh even if the cache is young")
+    authors_cmd.add_argument("--source", help="fetch the list from here instead")
+    authors_cmd.add_argument("--store")
+    authors_cmd.set_defaults(func=cmd_authors)
 
     meetings_cmd = commands.add_parser(
         "meetings", help="the BioHackathon list, cached from bhxiv-index")

@@ -123,6 +123,8 @@ def review_request(review, base_url):
         rows.append(f"  {'Submitter:':<12} {review['submitter_email']}")
     if meeting_line(review):
         rows.append(f"  {'Meeting:':<12} {meeting_line(review)}")
+    if review.get("spam"):
+        rows.extend(spam_lines(review))
 
     body = "\n".join(
         [
@@ -226,6 +228,16 @@ def decision_to_submitter(review, *, comment=None, base_url=""):
          SIGNATURE]
     )
     return subject, body + "\n"
+
+
+def spam_lines(review):
+    """The spam assessment, for the reviewer only: it is a judgement to help a person
+    decide, and telling a submitter they were scored 'maybe' invites them to game it."""
+    verdict = review.get("spam")
+    rows = [f"  {'Spam check:':<12} {verdict}"]
+    for reason in review.get("spam_reasons") or []:
+        rows.append(f"  {'':<12} - {reason.get('text')}")
+    return rows
 
 
 def ledger_section(ledger):
