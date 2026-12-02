@@ -964,19 +964,24 @@ def cmd_backfill(args):
     for version in versions:
         if version["retired_at"]:
             continue
+        stored = json.loads(version["authors"]) if version["authors"] else []
+        wants_orcids = any(not (a.get("orcid") if isinstance(a, dict) else False)
+                           for a in stored)
         wants_authors = not version["authors"]
         wants_abstract = not version["abstract"]
         wants_event = not version.get("event")
-        if not (wants_authors or wants_abstract or wants_event):
+        if not (wants_authors or wants_abstract or wants_event or wants_orcids):
             continue
         status, record = _zenodo_record(version["recid"], sandbox=args.sandbox)
         if status != 200:
             report.append({"recid": version["recid"], "error": f"HTTP {status}"})
             continue
         metadata = record.get("metadata") or {}
-        authors = [c.get("name") for c in (metadata.get("creators") or []) if c.get("name")]
+        authors = [{"name": c.get("name"), "orcid": c.get("orcid")}
+                   for c in (metadata.get("creators") or []) if c.get("name")]
         excerpt = excerpt_from_text(metadata.get("description") or "")
-        entry = {"recid": version["recid"], "authors": wants_authors, "abstract": wants_abstract}
+        entry = {"recid": version["recid"], "authors": wants_authors or wants_orcids,
+                 "abstract": wants_abstract}
         if wants_event:
             keywords = [str(k) for k in (metadata.get("keywords") or [])]
             store.set_version_metadata(version["id"],
@@ -985,7 +990,7 @@ def cmd_backfill(args):
         if not args.dry_run:
             store.set_version_metadata(
                 version["id"],
-                authors=authors if wants_authors and authors else None,
+                authors=authors if (wants_authors or wants_orcids) and authors else None,
                 abstract=(excerpt["excerpt"] or None) if wants_abstract else None,
                 abstract_lines=excerpt["lines"] if wants_abstract else None,
                 abstract_truncated=excerpt["truncated"] if wants_abstract else None)

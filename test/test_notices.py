@@ -160,6 +160,10 @@ class SubmitterTest(unittest.TestCase):
         self.assertIn("Submission received", subject)
         self.assertEqual(to, "someone@example.org")
         self.assertIn("is in review", body)
+        self.assertIn("not approved for", body)
+        self.assertIn("biohackathons are closed without a reply", body)
+        self.assertIn("closed without a reply. Nothing else is needed from you now:",
+                      body.replace("\n", " "), "the sentence must follow its own full stop")
         self.assertIn("10.5281/zenodo.2", body)
         self.assertIn("DBCLS BioHackathon", body)
         self.assertNotIn("Accept", body, "a receipt does not ask the submitter to decide")
