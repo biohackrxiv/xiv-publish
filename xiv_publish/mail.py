@@ -116,7 +116,13 @@ def send(subject, body, *, to, sender=None):
 
     context = ssl.create_default_context(cafile=values["SMTP_CA"])
     try:
-        relay = smtplib.SMTP(values["SMTP_HOST"], values["SMTP_PORT"], timeout=60)
+        # `local_hostname` is not a detail: without it smtplib calls socket.getfqdn()
+        # in its constructor, and in a container that lookup took 8-12 seconds (its
+        # resolver tries unreachable IPv6 nameservers before falling back).  It is also
+        # the HELO we want to send, so passing it makes the greeting deterministic and
+        # cheap.
+        relay = smtplib.SMTP(values["SMTP_HOST"], values["SMTP_PORT"], timeout=60,
+                             local_hostname=values["SMTP_HELO"])
         try:
             relay.ehlo(values["SMTP_HELO"])
             relay.starttls(context=context)
