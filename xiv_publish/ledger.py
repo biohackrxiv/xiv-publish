@@ -309,6 +309,9 @@ def write(root, record, *, commit_message=None, push=False):
     if problems:
         raise LedgerError("refusing to write an invalid record: " + "; ".join(problems))
 
+    # Pull before touching the tree: see _pull for why the order matters.
+    upstream = _pull(root) if (commit_message or push) else {}
+
     (root / "papers").mkdir(parents=True, exist_ok=True)
     # The copy in the repository is the authority until the context URL answers, so it
     # has to keep up with the vocabulary: a term added here and not there makes the
@@ -325,8 +328,16 @@ def write(root, record, *, commit_message=None, push=False):
     # acceptance (a mail, a page) needs the thing it just wrote, not a promise to
     # write it.
     result = {"path": str(path), "record": record, "committed": False, "pushed": False}
-    if commit_message:
-        result.update(_git(root, record, commit_message, push=push))
+    # Asking for a push is asking for a commit: a record that is pushed has to be in
+    # the history, and a caller that says "push this" should not have to invent a
+    # message for it.
+    if commit_message or push:
+        message = commit_message or f"Record {record['identifier']}"
+        result.update({k: v for k, v in upstream.items() if k == "pulled"})
+        result.update(_git(root, record, message, push=push))
+        if upstream.get("git_output"):
+            result["git_output"] = " | ".join(
+                part for part in (upstream["git_output"], result.get("git_output")) if part)
     return result
 
 
@@ -335,17 +346,26 @@ def _git(root, record, message, *, push=False):
     itself is in the database already, and the file is on disk either way."""
     path = path_for(record["identifier"], record.get("dateAccepted"), root)
 
+    # `safe.directory' because the repository is a bind mount: it is owned by the
+    # host's user, and inside a system container we are a different uid entirely
+    # (root here, 1000 there), which git treats as "detected dubious ownership" and
+    # refuses to touch.  Declaring this one directory trusted is deployment
+    # independent -- a global gitconfig would live in the container's overlay and be
+    # thrown away by the next rebuild, which is exactly when it is needed again.
+    trusted = ["-c", f"safe.directory={root}"]
+
     def run(*args):
-        return subprocess.run(["git", "-C", str(root), *args],
+        return subprocess.run(["git", *trusted, "-C", str(root), *args],
                               capture_output=True, text=True)
 
     try:
         if not (root / ".git").exists():
             run("init", "--quiet")
+        out = {"committed": False}
         run("add", "ledger-context.jsonld", str(path))
         commit = run("commit", "--quiet", "-m", message)
-        out = {"committed": commit.returncode == 0,
-               "git_output": (commit.stdout + commit.stderr).strip()}
+        out["committed"] = commit.returncode == 0
+        out["git_output"] = (commit.stdout + commit.stderr).strip()
         if out["committed"]:
             head = run("rev-parse", "--short", "HEAD")
             if head.returncode == 0:
@@ -367,6 +387,27 @@ def _git(root, record, message, *, push=False):
         return out
     except (OSError, subprocess.SubprocessError) as error:
         return {"committed": False, "git_output": f"{type(error).__name__}: {error}"}
+
+
+def _pull(root):
+    """Bring the clone up to date, before anything is written into it.
+
+    CI regenerates index.json on every push, so a clone that sat still for a day is a
+    day behind, and a commit made on top of it is rejected.  The pull has to happen
+    *first*: `git pull --rebase` refuses to run with unstaged changes, and the record
+    this function is called for is exactly such a change once it is on disk.  That is
+    how a withdrawal of ours was written, committed -- and rebased never.
+    """
+    root = Path(root)
+    if not (root / ".git").exists():
+        return {"pulled": None, "git_output": ""}
+    trusted = ["-c", f"safe.directory={root}"]
+    pulled = subprocess.run(["git", *trusted, "-C", str(root), *_pull_arguments()],
+                            capture_output=True, text=True)
+    out = {"pulled": pulled.returncode == 0}
+    if pulled.returncode != 0:
+        out["git_output"] = "pull failed: " + (pulled.stderr or pulled.stdout).strip()
+    return out
 
 
 def _push_arguments():
@@ -432,10 +473,15 @@ def lint_index(document):
 
 
 def _pull_arguments():
-    """`git pull --rebase` with the same credentials as the push."""
-    return _push_arguments()[:1] + ["-c", "pull.rebase=true", "pull", "--quiet"] \
-        if os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") else \
-        ["pull", "--rebase", "--quiet"]
+    """`git pull --rebase` with the same credentials as the push.
+
+    The credentials are taken as "everything the push needs except the push itself":
+    `_push_arguments()[:1]` looked like that and was not -- it kept the `-c` and threw
+    away its key, so git answered "key does not contain a section: -c" and the fetch
+    that was supposed to bring the clone up to date never happened."""
+    if not (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")):
+        return ["pull", "--rebase", "--quiet"]
+    return [*_push_arguments()[:-2], "-c", "pull.rebase=true", "pull", "--quiet"]
 
 
 RECORD_SUFFIXES = (".jsonld", ".json")

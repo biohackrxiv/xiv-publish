@@ -6,8 +6,11 @@ Run with the tool's own interpreter:
     python3 -m unittest discover -s test -v
 """
 import json
+import os
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from xiv_publish import ledger
@@ -332,6 +335,100 @@ class ExtensionTest(unittest.TestCase):
             failures = ledger.verify(root)
             self.assertEqual(len(failures), 1)
             self.assertIn("should be called", " ".join(failures[0][1]))
+
+
+class PushTest(unittest.TestCase):
+    """A record is written into a clone that CI has moved under.
+
+    The branch moves on every acceptance, because the workflow regenerates index.json
+    and commits it.  A clone that is even one commit behind would commit the record
+    against a stale tree and be rejected on push, so the write path pulls first and
+    then pushes a fast-forward.
+    """
+
+    def setUp(self):
+        self.env = dict(os.environ,
+                        GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.org",
+                        GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.org")
+        for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+            self.env.pop(name, None)
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(("git",) + args, cwd=cwd, env=self.env, check=True,
+                              capture_output=True, text=True)
+
+    def test_the_pull_happens_before_the_record_is_written(self):
+        # The record is a modified tracked file the second time it is written, and
+        # `git pull --rebase` refuses to run next to unstaged changes -- so a pull after
+        # the write is a pull that never happens.
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, clone, other = (Path(tmp) / "origin.git", Path(tmp) / "clone",
+                                    Path(tmp) / "other")
+            self.git("init", "--quiet", "--bare", "--initial-branch=main", str(origin))
+            self.git("clone", "--quiet", str(origin), str(clone))
+            self.git("-C", str(clone), "config", "branch.main.remote", "origin")
+            self.git("-C", str(clone), "config", "branch.main.merge", "refs/heads/main")
+
+            record = ledger.record_for(review())
+            first = ledger.write(clone, record, push=True,
+                                 commit_message=f"Accepted {record['identifier']}")
+            self.assertTrue(first["pushed"], first.get("git_output"))
+
+            # CI lands a commit; our clone is behind and the record file is now tracked,
+            # so rewriting it makes the tree dirty.
+            self.git("clone", "--quiet", str(origin), str(other))
+            (other / "index.json").write_text("{}\n")
+            self.git("-C", str(other), "add", "index.json")
+            self.git("-C", str(other), "commit", "--quiet", "-m", "Regenerate index.json")
+            self.git("-C", str(other), "push", "--quiet", "origin", "main")
+
+            withdrawn = ledger.record_for(review(), event="withdrawn", note="test")
+            again = ledger.write(clone, withdrawn, push=True,
+                                 commit_message=f"Withdrew {record['identifier']}: test")
+            self.assertTrue(again["pulled"], again.get("git_output"))
+            self.assertTrue(again["pushed"], again.get("git_output"))
+
+    def test_every_dash_c_carries_a_key_and_a_value(self):
+        # git reads a bare `-c` as a config pair and dies with "key does not contain a
+        # section", which is how the pull that should precede a push silently never ran.
+        for token in (None, "a-token"):
+            with mock.patch.dict(os.environ, {}, clear=False):
+                for name in ("GH_TOKEN", "GITHUB_TOKEN"):
+                    os.environ.pop(name, None)
+                if token:
+                    os.environ["GH_TOKEN"] = token
+                for args in (ledger._push_arguments(), ledger._pull_arguments()):
+                    for index, argument in enumerate(args):
+                        if argument == "-c":
+                            self.assertIn("=", args[index + 1], args)
+
+    def test_the_clone_is_pulled_before_the_record_is_added(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = Path(tmp) / "origin.git"
+            clone = Path(tmp) / "clone"
+            other = Path(tmp) / "other"
+            self.git("init", "--quiet", "--bare", "--initial-branch=main", str(origin))
+            self.git("clone", "--quiet", str(origin), str(clone))
+            self.git("-C", str(clone), "config", "branch.main.remote", "origin")
+            self.git("-C", str(clone), "config", "branch.main.merge", "refs/heads/main")
+
+            # CI lands a commit while our clone sits still.
+            self.git("clone", "--quiet", str(origin), str(other))
+            (other / "index.json").write_text("{}\n")
+            self.git("-C", str(other), "add", "index.json")
+            self.git("-C", str(other), "commit", "--quiet", "-m", "Regenerate index.json")
+            self.git("-C", str(other), "push", "--quiet", "origin", "main")
+
+            record = ledger.record_for(review())
+            result = ledger.write(clone, record, push=True,
+                                  commit_message=f"Accepted {record['identifier']}")
+
+            self.assertTrue(result["pulled"], result.get("git_output"))
+            self.assertTrue(result["committed"], result.get("git_output"))
+            self.assertTrue(result["pushed"], result.get("git_output"))
+            log = self.git("-C", str(origin), "log", "--oneline", "main").stdout
+            self.assertIn("Regenerate index.json", log)
+            self.assertIn("Accepted", log)
 
 
 class IndexTest(unittest.TestCase):
