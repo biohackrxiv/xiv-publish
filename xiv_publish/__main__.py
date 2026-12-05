@@ -427,10 +427,10 @@ def _recipients(explicit):
     """
     if explicit:
         return list(dict.fromkeys(explicit))
-    board = os.environ.get("EDITOR_EMAIL", "pat@thebird.nl")
+    board = os.environ.get("EDITOR_EMAIL", "pat01@thebird.nl")
     submitter = os.environ.get("SUBMITTER_EMAIL", board)
-    # Today the submitter is a placeholder and is the same mailbox as the board; a
-    # decision must not be announced twice to one address.
+    # A decision must not be announced twice to one address, and with no submitter on
+    # record this falls back to the board's own mailbox.
     return list(dict.fromkeys([board, submitter]))
 
 
@@ -563,7 +563,7 @@ def cmd_review_request(args):
     subject, body, editor_url = notices.review_request(data, args.base_url)
     # The board is asked; the submitter is not, until there is a decision.
     recipients = list(args.mail_to) if args.mail_to else [
-        os.environ.get("EDITOR_EMAIL", "pat@thebird.nl")
+        os.environ.get("EDITOR_EMAIL", "pat01@thebird.nl")
     ]
     result = _send(subject, body, recipients, dry_run=args.dry_run)
     # The submitter hears that the paper is in review.  Separate message, separate
@@ -688,7 +688,7 @@ def cmd_review_decide(args):
     # Two messages, never one with two recipients: the board hears what was decided, the
     # submitter hears what it means for their paper.  Nobody is copied to anybody.
     board = list(args.mail_to) if args.mail_to else [
-        os.environ.get("EDITOR_EMAIL", "pat@thebird.nl")]
+        os.environ.get("EDITOR_EMAIL", "pat01@thebird.nl")]
     result = _send(subject, body, board, dry_run=args.dry_run)
     submitter = (data.get("submitter_email")
                  or os.environ.get("SUBMITTER_EMAIL", "")).strip()
