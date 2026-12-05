@@ -926,6 +926,36 @@ def _withdraw_from_ledger(store, data, ledger_path, reason, push=False):
         return {"error": str(error)}
 
 
+def cmd_render(args):
+    """Record a render the service performed, or ask what the last one took.
+
+    The preview container has no database of its own and its work directory dies with
+    it; this table is where "how long does a preview take" can be answered from, and
+    the service calls it as it finishes (or as it gives up).
+    """
+    store = Store(args.store, sandbox=args.sandbox)
+    if args.record:
+        if not args.repository or args.seconds is None or not args.outcome:
+            print("render --record needs --repository, --seconds and --outcome",
+                  file=sys.stderr)
+            return 2
+        if args.outcome not in ("ok", "failed"):
+            print("render --outcome is ok or failed", file=sys.stderr)
+            return 2
+        result = store.record_render(args.repository, args.seconds, args.outcome,
+                                     started_at=args.started_at,
+                                     paper_id=args.paper_id, pdf_bytes=args.pdf_bytes,
+                                     pages=args.pages, error=args.error)
+    else:
+        result = store.last_render(args.repository)
+        if result is None:
+            print("no renders recorded", file=sys.stderr)
+            return 3
+    json.dump({"render": result}, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
 def cmd_retire(args):
     """Mark a version as no longer existing, and withdraw it from the ledger."""
     store = Store(args.store, sandbox=args.sandbox)
@@ -1253,6 +1283,21 @@ def main(argv=None):
     mail_cmd.add_argument("--body-file", required=True, help="a file, or - for stdin")
     mail_cmd.add_argument("--dry-run", action="store_true", help="say what would be sent")
     mail_cmd.set_defaults(func=cmd_mail)
+
+    render_cmd = commands.add_parser(
+        "render", help="record what a preview took, or print the last one")
+    render_cmd.add_argument("--record", action="store_true",
+                            help="record a render instead of printing the last one")
+    render_cmd.add_argument("--repository", help="the repository that was rendered")
+    render_cmd.add_argument("--seconds", type=float, help="how long it took")
+    render_cmd.add_argument("--outcome", help="ok or failed")
+    render_cmd.add_argument("--started-at", help="ISO timestamp, default now")
+    render_cmd.add_argument("--paper-id", help="the staged id")
+    render_cmd.add_argument("--pdf-bytes", type=int)
+    render_cmd.add_argument("--pages", type=int)
+    render_cmd.add_argument("--error", help="the refusal, first line")
+    render_cmd.add_argument("--store", help="the submissions database")
+    render_cmd.set_defaults(func=cmd_render)
 
     request_cmd = commands.add_parser(
         "review-request", help="mint the editor's link and mail the review request")

@@ -81,6 +81,23 @@ CREATE INDEX IF NOT EXISTS versions_by_paper ON versions(paper_id, id);
 -- A review can be decided again -- a rejection is not a tombstone, and the board may
 -- change its mind after a revision or without one.  So the decisions are their own
 -- rows: the reviews row holds the current state, and this holds how it got there.
+-- Every render the preview service performs.  "How long does a preview take" should be
+-- a question with an answer rather than an impression, and the answer has to survive a
+-- restart of the container: the work directory does not.
+CREATE TABLE IF NOT EXISTS renders (
+    id            INTEGER PRIMARY KEY,
+    repository    TEXT NOT NULL,
+    started_at    TEXT NOT NULL,
+    seconds       REAL NOT NULL,
+    outcome       TEXT NOT NULL,      -- ok | failed
+    paper_id      TEXT,               -- the staged id, when it rendered
+    pdf_bytes     INTEGER,
+    pages         INTEGER,
+    error         TEXT                -- the refusal, first line, when it did not
+);
+
+CREATE INDEX IF NOT EXISTS renders_started_at ON renders(started_at);
+
 CREATE TABLE IF NOT EXISTS decisions (
     id         INTEGER PRIMARY KEY,
     review_id  INTEGER NOT NULL REFERENCES reviews(id),
@@ -704,6 +721,31 @@ class Store:
 
     def review(self, token):
         row = self.db.execute("SELECT * FROM reviews WHERE token = ?", (token,)).fetchone()
+        return dict(row) if row else None
+
+    def record_render(self, repository, seconds, outcome, *, started_at=None,
+                      paper_id=None, pdf_bytes=None, pages=None, error=None):
+        """Remember one render, so the next question about speed has evidence."""
+        started_at = started_at or datetime.datetime.now(datetime.timezone.utc) \
+            .isoformat(timespec="seconds")
+        self.db.execute(
+            """INSERT INTO renders (repository, started_at, seconds, outcome, paper_id,
+                                    pdf_bytes, pages, error)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (repository, started_at, round(float(seconds), 1), outcome, paper_id,
+             pdf_bytes, pages, error))
+        self.db.commit()
+        return self.last_render()
+
+    def last_render(self, repository=None):
+        """The most recent render, optionally only for one repository."""
+        if repository:
+            row = self.db.execute(
+                "SELECT * FROM renders WHERE repository = ? ORDER BY id DESC LIMIT 1",
+                (repository,)).fetchone()
+        else:
+            row = self.db.execute(
+                "SELECT * FROM renders ORDER BY id DESC LIMIT 1").fetchone()
         return dict(row) if row else None
 
     def review_for_doi(self, doi):
