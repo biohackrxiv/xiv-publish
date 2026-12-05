@@ -225,6 +225,27 @@ class DecisionTest(unittest.TestCase):
         self.assertIn("Commit: abc1234", body)
         self.assertIn('"identifier": "10.5281/zenodo.2"', body)
 
+    def test_a_push_that_failed_is_said_so(self):
+        # The failure that started this: the commit existed, the push was refused, and the
+        # mail read like a success -- so the record was a claim nobody could go and find.
+        record = {"@id": "https://doi.org/10.5281/zenodo.2", "identifier": "10.5281/zenodo.2"}
+        ledger = {"path": "/ledger/papers/x.json", "committed": True, "commit": "abc1234",
+                  "pushed": False, "record": record,
+                  "git_output": "push failed: could not read Username for github.com"}
+        _, body = notices.decision(review(status="accepted"), comment="fine",
+                                   base_url="", ledger=ledger)
+        self.assertIn("NOT in the public repository", body)
+        self.assertIn("could not read Username", body)
+
+    def test_no_cry_of_wolf_when_no_push_was_asked_for(self):
+        # A deployment with LEDGER_PUSH unset never pushes; saying "NOT pushed" on every
+        # decision there would train the board to ignore the line that matters.
+        ledger = {"path": "/ledger/papers/x.json", "committed": True, "commit": "abc1234",
+                  "pushed": None, "record": {"@id": "https://doi.org/10.5281/zenodo.2"}}
+        _, body = notices.decision(review(status="accepted"), comment=None, base_url="",
+                                   ledger=ledger)
+        self.assertNotIn("NOT in the public repository", body)
+
     def test_a_ledger_that_could_not_be_written_is_said_so(self):
         _, body = notices.decision(review(status="accepted"), comment=None, base_url="",
                                    ledger={"error": "git push failed"})

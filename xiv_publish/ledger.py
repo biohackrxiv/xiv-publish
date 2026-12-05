@@ -327,7 +327,10 @@ def write(root, record, *, commit_message=None, push=False):
     # The record travels back with the result: a caller that announces the
     # acceptance (a mail, a page) needs the thing it just wrote, not a promise to
     # write it.
-    result = {"path": str(path), "record": record, "committed": False, "pushed": False}
+    # `pushed` is None, not False, when nobody asked for a push: the difference matters,
+    # because a mail that says "NOT pushed" about a deployment that never pushes would be
+    # crying wolf on every decision.
+    result = {"path": str(path), "record": record, "committed": False, "pushed": None}
     # Asking for a push is asking for a commit: a record that is pushed has to be in
     # the history, and a caller that says "push this" should not have to invent a
     # message for it.

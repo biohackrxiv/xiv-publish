@@ -264,6 +264,13 @@ def ledger_section(ledger):
     if ledger.get("committed") is False:
         where.append("  (written to disk, not committed: "
                      + (ledger.get("git_output") or "git did not run") + ")")
+    elif ledger.get("pushed") is False:
+        # Committed here, not in the public repository.  Yesterday's failure looked exactly
+        # like a success in the mail: the commit existed, the push had been refused, and
+        # nothing said so -- the record was a claim nobody could find.
+        where.append("  NOT in the public repository: the push failed ("
+                     + (ledger.get("git_output") or "git push did not run")
+                     + "). The commit is local to the service until it is pushed.")
     body = json.dumps(record, indent=2)
     return ["", "Ledger record", "-" * 60, *where, "",
             *["  " + line for line in body.splitlines()], ""]
