@@ -303,36 +303,6 @@ def ledger_section(ledger):
             *["  " + line for line in body.splitlines()], ""]
 
 
-def address_certified(review, certified_at=None):
-    """Tell the board that a submitter's address has been confirmed.
-
-    One line, and no address in it: the board already knows who submitted what from the
-    request mail, and this adds only the fact that the address reached a human.
-    """
-    title = review.get("title") or "(untitled)"
-    subject = f"[BioHackrXiv] submitter address confirmed: {title}"
-    rows = [
-        f"  Title:       {title}",
-        f"  Zenodo:      {review.get('record') or review.get('doi') or '(no record)'}",
-        f"  This PDF:    {review.get('doi') or '(no DOI yet)'}",
-        f"  Confirmed:   {certified_at or 'just now'}",
-    ]
-    if review.get("meeting_title"):
-        rows.append(f"  Meeting:     {review['meeting_title']}")
-    body = "\n".join(
-        ["The submitter of this paper has confirmed that their e-mail address works.",
-         "",
-         *rows,
-         "",
-         "Nothing was waiting for this: the submission is where it was. It is a signal, not a",
-         "decision -- an address that never confirms is worth weighing, and one that does has",
-         "reached a person.",
-         "",
-         "-- ",
-         SIGNATURE])
-    return subject, body + "\n"
-
-
 def decision(review, *, comment=None, base_url="", decided_at=None, ledger=None):
     """The message that says what the board decided.
 

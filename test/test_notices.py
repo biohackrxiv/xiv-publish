@@ -284,15 +284,6 @@ class CertificationTest(unittest.TestCase):
         _, without, _ = notices.submission_received(review, "https://preview.example.org")
         self.assertNotIn("confirm it", without)
 
-    def test_the_board_is_told_without_being_shown_the_address(self):
-        review = {"title": "A paper", "doi": "10.5281/zenodo.2",
-                  "record": "https://zenodo.org/records/2",
-                  "submitter_email": "you@example.org"}
-        subject, body = notices.address_certified(review, "2026-12-07T06:30:00+00:00")
-        self.assertIn("address confirmed", subject)
-        self.assertIn("10.5281/zenodo.2", body)
-        self.assertNotIn("you@example.org", body)
-
     def test_the_request_mail_says_whether_the_address_is_confirmed(self):
         review = {"title": "A paper", "doi": "10.5281/zenodo.2", "token": "t",
                   "submitter_email": "you@example.org", "submitted_at": "2026-12-07T06:00:00Z"}

@@ -410,6 +410,10 @@ def cmd_review_show(args):
     if review is None:
         print("no such review", file=sys.stderr)
         return 2
+    # Whether the submitter's address has been confirmed is a fact about the *address*, and
+    # the page that accepts or rejects is where it belongs -- beside the spam statement, not
+    # in another mail to the board.
+    review["address_certified"] = store.email_certified(review.get("submitter_email"))
     json.dump(review, sys.stdout, indent=2)
     sys.stdout.write("\n")
     return 0
@@ -986,18 +990,10 @@ def cmd_certify(args):
         if result is None:
             print("that link is not valid any more", file=sys.stderr)
             return 3
-        # The board hears about a *first* confirmation only: a second click, or a second
-        # paper from the same address, must not mail them again.
-        notified = None
-        if args.notify and result["first_time"] and result.get("review_id"):
-            review = store.review_by_id(result["review_id"])
-            if review:
-                data = store.to_json(review)
-                subject, body = notices.address_certified(data, result["certified_at"])
-                recipients = [os.environ.get("EDITOR_EMAIL", "pat01@thebird.nl")]
-                notified = _send(subject, body, recipients, dry_run=args.dry_run)
-        json.dump({"certification": result, "notified": notified is not None}, sys.stdout,
-                  indent=2)
+        # No mail.  A confirmation is not news the board needs in an inbox: it is a fact
+        # about the address, and it is shown where the board already is -- on the page where
+        # they accept or reject, beside the spam statement.
+        json.dump({"certification": result}, sys.stdout, indent=2)
         sys.stdout.write("\n")
         return 0
     if not args.address:
@@ -1356,9 +1352,7 @@ def main(argv=None):
     certify_cmd.add_argument("--status", action="store_true",
                              help="what we know about the address (the default)")
     certify_cmd.add_argument("--confirm", help="confirm with a token from such a link")
-    certify_cmd.add_argument("--notify", action="store_true",
-                             help="with --confirm: tell the board, once, if this is a first "
-                                  "confirmation")
+
     certify_cmd.add_argument("--store", help="the submissions database")
     certify_cmd.add_argument("--dry-run", action="store_true",
                              help="say what would be sent, and send nothing")
