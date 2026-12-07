@@ -982,6 +982,14 @@ def cmd_certify(args):
         certify --status ADDRESS   what we know
     """
     store = Store(args.store, sandbox=args.sandbox)
+    if args.reset:
+        entry = store.reset_certification(args.address)
+        if entry is None:
+            print("no such address", file=sys.stderr)
+            return 3
+        json.dump({"address": entry["address"], "certified": False}, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
     if args.peek:
         result = store.peek_certification(args.peek)
         if result is None:
@@ -1352,6 +1360,9 @@ def main(argv=None):
     certify_cmd.add_argument("--address", help="the address to make a link for, or to ask about")
     certify_cmd.add_argument("--link", action="store_true",
                              help="mint a link (nothing if the address is already certified)")
+    certify_cmd.add_argument("--reset", action="store_true",
+                             help="forget a confirmation (a test, a forwarded link, a "
+                                  "mailbox that changed hands)")
     certify_cmd.add_argument("--peek", metavar="TOKEN",
                              help="what a link would do, without spending it")
     certify_cmd.add_argument("--status", action="store_true",

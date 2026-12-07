@@ -7,7 +7,11 @@
  *   - an acceptance can be *changed* for seven days, and a change is a second
  *     decision that keeps the first one (the mail says "ACCEPTED (was REJECTED)");
  *   - a decision is about a deposited *version*, so the states hang off a record,
- *     and a record that Zenodo has deleted takes the version out of play entirely.
+ *     and a record that Zenodo has deleted takes the version out of play entirely;
+ *   - every decision records *who* made it, and every review carries a parallel
+ *     fact: whether the submitter's address has been confirmed.  Neither is a state
+ *     -- one is a name, the other a signal read beside the spam check -- and neither
+ *     sends a mail of its own.
  *
  *   dot -Tsvg review.dot -o review.svg
  *   dot -Tpng -Gdpi=150 review.dot -o review.png
@@ -36,8 +40,18 @@ digraph review {
                fillcolor="#eceff1", penwidth=2];
     retired   [label="RETIRED\nZenodo answers 410", shape=note, fillcolor="#eceff1"];
 
+    /* the two facts that ride along with a review and change nothing */
+    address   [label="submitter address\nconfirmed · or claimed only\n(shown beside the spam check)",
+               shape=note, fillcolor="#eef7ff"];
+    reviewer  [label="decided by\nthe board member's name\n(in the board's copy only)",
+               shape=note, fillcolor="#eef7ff"];
+
     /* what the system does at each transition */
     mint      [label="mint the token\n(one per version)", shape=note, fillcolor="#f5f5f5"];
+    cert      [label="mint a confirmation link\n(once per address, unless\nalready confirmed)",
+               shape=note, fillcolor="#f5f5f5"];
+    confirm   [label="confirm page: GET asks,\nPOST certifies, no mail",
+               shape=note, fillcolor="#f5f5f5"];
     mail_dec  [label="decision mail\nwhich says what changed", shape=note, fillcolor="#f5f5f5"];
     ledger_in [label="write papers/<doi>.jsonld\ncommit, push", shape=note, fillcolor="#f5f5f5"];
     ledger_out[label="rewrite as withdrawn\ncommit, push", shape=note, fillcolor="#f5f5f5"];
@@ -45,8 +59,11 @@ digraph review {
     /* entering */
     deposited -> pending [penwidth=2, label="  Submit to BioHackrXiv"];
     mint      -> pending [style=dashed, arrowhead=none, label="  before the mail"];
+    cert      -> pending [style=dashed, arrowhead=none, label="  with the receipt"];
+    confirm   -> address [style=dashed, label="  the submitter\n  follows it"];
 
     /* the first decision */
+    pending -> reviewer [penwidth=2, style=dashed, arrowhead=none, label="  Accept, with your name"];
     pending -> accepted [penwidth=2, label="  Accept"];
     pending -> rejected [penwidth=2, label="  Reject"];
     pending -> spam     [penwidth=2, style=dashed, label="  one click in the mail:\n  no mail to the submitter"];

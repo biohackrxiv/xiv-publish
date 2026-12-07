@@ -869,6 +869,21 @@ class Store:
                 "certified": bool(entry and entry["certified_at"]),
                 "first_time": not (entry and entry["certified_at"])}
 
+    def reset_certification(self, address):
+        """Forget that an address was confirmed.
+
+        Needed more often than it sounds: a certification made in a test, a link forwarded to
+        the wrong person, a mailbox that changed hands.  The address stays, the claim goes.
+        """
+        entry = self.email(address)
+        if entry is None:
+            return None
+        self.db.execute("UPDATE emails SET certified_at = NULL WHERE id = ?", (entry["id"],))
+        self.db.execute("UPDATE email_certifications SET used_at = COALESCE(used_at, ?) "
+                        "WHERE email_id = ?", (now(), entry["id"]))
+        self.db.commit()
+        return self.email(address)
+
     def record_render(self, repository, seconds, outcome, *, started_at=None,
                       paper_id=None, pdf_bytes=None, pages=None, error=None):
         """Remember one render, so the next question about speed has evidence."""

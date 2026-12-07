@@ -11,8 +11,8 @@
  *   the bottom lane   what xiv-publish does: everything that leaves the building
  *                     (Zenodo, mail, the ledger repository, git)
  *
- * Two things the picture exists to make obvious, because they are what is easy to
- * get wrong and expensive to discover later:
+ * What the picture exists to make obvious, because it is what is easy to get wrong and
+ * expensive to discover later:
  *
  *   1. There are TWO decisions.  Depositing puts a PDF in a record; asking the board
  *      to review it is a separate act, and a paper can be deposited and never
@@ -20,6 +20,12 @@
  *   2. The dotted boundary is the whole architecture: the preview server renders
  *      pages and owns the database, and everything that talks to the outside world
  *      is on the tool's side of it.
+ *   3. There is ONE renderer.  The form a person uses and the JSON API a program uses
+ *      are two doors into the same sequence -- clone, paper.md, gen-pdf, record -- so
+ *      a paper that fails, fails with the same words in both.
+ *   4. Rendering is bounded and cached: two at a time, a budget per hour, and a cache
+ *      keyed by (repository, commit), so the same sources are never rendered twice.
+ *      A cache hit costs nothing and is therefore never limited.
  *
  * Shapes: box = a step, cylinder = a store, note = something a human reads,
  * parallelogram = a decision.  Thick = the ordinary path, dashed = a repair.
@@ -38,17 +44,21 @@ digraph bhxiv {
     author [label="Author\na repository with paper.md", fillcolor="#f2f2f2"];
 
     /* ------------------------------------------------------- preview service */
-    render  [label="render the PDF\nreproducible: same sources →\nsame sha256"];
+    api     [label="JSON API   /api/version · /api/gen-pdf\nfor a program: render, and be told\nwhat is wrong in words",
+             fillcolor="#dff0d8"];
+    render  [label="ONE RENDERER\nclone · paper.md · clean it · gen-pdf\nbounded: two at a time, a budget per hour\ncached by (repository, commit)"];
+    limits  [label="refusals a caller can read\n429 busy or budget + Retry-After\n422 the paper's own fault", shape=note, fillcolor="#fff8e1"];
     preview [label="preview page\nthe PDF in a frame,\nwith its sha256", fillcolor="#dff0d8"];
     token   [label="token screen\nthe author's own Zenodo\ntoken, for this request", shape=note, fillcolor="#fff8e1"];
-    store   [label="submissions.sqlite\npapers · versions\nreviews · decisions", shape=cylinder, fillcolor="#eceff1"];
-    editor  [label="editor page   /editor/<token>/<doi>\nthe PDF · Accept · Reject · comment", fillcolor="#dff0d8"];
+    store   [label="submissions.sqlite\npapers · versions · reviews · decisions\nemails · email_certifications · renders", shape=cylinder, fillcolor="#eceff1"];
+    editor  [label="editor page   /editor/<token>/<doi>\nthe PDF · spam check · address state\nAccept · Reject · comment · your name", fillcolor="#dff0d8"];
 
     /* ------------------------------------------------------------------ tool */
     deposit  [label="deposit\ncreate · new version ·\nnothing (same sha256)", fillcolor="#e8f4fd"];
     request  [label="review request mail\nthe editor link is a token\n+ a one-click spam link", fillcolor="#e8f4fd"];
     receipt  [label="receipt mail\n\"in review\"", fillcolor="#e8f4fd"];
     spam     [label="rejected as spam\nsilently: no mail at all", fillcolor="#fdecea"];
+    certify  [label="confirm page   /certify/<token>\nGET asks, POST confirms\nno mail is sent for it", shape=note, fillcolor="#fff8e1"];
     decide   [label="record the decision\nonce, changeable for 7 days", shape=parallelogram, fillcolor="#fff8e1"];
     notify   [label="decision mail\nto board and submitter", fillcolor="#e8f4fd"];
     record   [label="write papers/<doi>.jsonld\nand commit", fillcolor="#e8f4fd"];
@@ -69,7 +79,10 @@ digraph bhxiv {
     epmc   [label="Europe PMC", shape=note, fillcolor="#f2f2f2"];
 
     /* ------------------------------------------------------- the ordinary path */
-    author  -> render  [penwidth=2];
+    author  -> render  [penwidth=2, label="  the form"];
+    api     -> render  [penwidth=2, label="  or a program"];
+    render  -> api     [penwidth=2, style=dashed, label="  the same words\n  as the page"];
+    limits  -> render  [style=dashed, arrowhead=none, label="  before a clone"];
     render  -> preview [penwidth=2];
     preview -> token   [penwidth=2, label="  Submit to Zenodo"];
     token   -> deposit [penwidth=2, label="  the record lands in\n  the author's account"];
@@ -81,13 +94,15 @@ digraph bhxiv {
     request -> board   [penwidth=2];
     request -> receipt [penwidth=2, style=dashed];
     receipt -> store   [penwidth=2, style=dashed, label="  the address: here\n  and nowhere else"];
+    receipt -> certify [penwidth=1.6, style=dashed, label="  a one-use link,\n  once per address"];
+    certify -> store   [style=dashed, label="  certified_at, remembered\n  for every later paper"];
     request -> store   [penwidth=2, style=dashed, label="  mints the token\n  before it is sent"];
     board   -> editor  [penwidth=2, label="  follows the link"];
     board   -> spam    [penwidth=2, style=dashed, label="  or closes it\n  in one click"];
     editor  -> decide  [penwidth=2];
-    decide  -> store   [penwidth=2];
+    decide  -> store   [penwidth=2, label="  with the name of\n  who decided"];
     decide  -> notify  [penwidth=2];
-    notify  -> board   [penwidth=2];
+    notify  -> board   [penwidth=2, label="  the board's copy says who\n  decided; the submitter's\n  does not"];
 
     decide  -> record  [penwidth=2, label="  accept"];
     record  -> ledger  [penwidth=2];
