@@ -288,6 +288,17 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+# Tokens end up on a command line -- `review-show <token>` -- and a token starting with "-"
+# is read as an option by every parser, including ours: a review whose token was minted that
+# way could not be opened at all.  So the first character is always a letter that no option
+# starts with.  Tokens already issued keep working: the callers pass "--" before them.
+TOKEN_PREFIX = "r"
+
+
+def new_token(nbytes=24):
+    return TOKEN_PREFIX + secrets.token_urlsafe(nbytes)
+
+
 def _normalise_address(address):
     """One mailbox, one row: "Pat@Example.org " and "pat@example.org" are the same person,
     and certifying one certifies the other."""
@@ -799,7 +810,7 @@ class Store:
         entry = self.email(address)
         if entry is None or entry.get("certified_at"):
             return None
-        token = secrets.token_urlsafe(32)
+        token = new_token(32)
         now = datetime.datetime.now(datetime.timezone.utc)
         self.db.execute(
             """INSERT INTO email_certifications

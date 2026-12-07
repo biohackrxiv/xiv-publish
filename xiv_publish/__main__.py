@@ -38,7 +38,7 @@ from pathlib import Path
 from .paper import (PaperError, abstract_excerpt, contribution_key, excerpt_from_text,
                     read_paper, source_files,
                     zenodo_metadata)
-from .store import Store, candidate_keys, file_sha256, paper_key
+from .store import new_token, Store, candidate_keys, file_sha256, paper_key
 from . import mail as mail_transport
 from . import audit, authors as author_list, ledger, meetings, notices, spam
 from .zenodo import PRODUCTION, SANDBOX, Zenodo, ZenodoError, record_status
@@ -391,7 +391,7 @@ def cmd_publish(args):
 def cmd_review_token(args):
     """Mint the token an editor receives by mail, or hand back the pending one."""
     store = Store(args.store, sandbox=args.sandbox)
-    token = args.token or secrets.token_urlsafe(24)
+    token = args.token or new_token(24)
     try:
         review = store.review_token(args.recid, token)
     except KeyError as error:
@@ -504,7 +504,7 @@ def cmd_meetings(args):
 def cmd_review_request(args):
     """Mint the editor's link and ask the board to review this deposited version."""
     store = Store(args.store, sandbox=args.sandbox)
-    token = args.token or ("dry-run-token" if args.dry_run else secrets.token_urlsafe(24))
+    token = args.token or ("dry-run-token" if args.dry_run else new_token(24))
     try:
         # A dry run composes without minting: the token is the capability to decide
         # the paper, and creating one to look at a mail message would be careless.
