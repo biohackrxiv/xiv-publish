@@ -106,7 +106,7 @@ def identifiers(review):
     return [f"  {name + ':':<12} {value}" for name, value in rows if value]
 
 
-def review_request(review, base_url):
+def review_request(review, base_url, address_certified=None):
     """The message that asks the editorial board to look at a deposited paper."""
     resubmission, status = subtitle(review)
     editor_url = base_url.rstrip("/") + f"/editor/{review['token']}/{review['doi']}"
@@ -121,6 +121,11 @@ def review_request(review, base_url):
     # is on Zenodo.
     if review.get("submitter_email"):
         rows.append(f"  {'Submitter:':<12} {review['submitter_email']}")
+        # A claim or a confirmation: the difference matters when a submission looks like spam,
+        # and it is a fact about the address, not about the paper.
+        rows.append(f"  {'Address:':<12} "
+                    + ("confirmed by its owner" if address_certified
+                       else "claimed only (a confirmation link was sent)"))
     if meeting_line(review):
         rows.append(f"  {'Meeting:':<12} {meeting_line(review)}")
     missing_orcid = review.get("authors_without_orcid") or []
@@ -156,7 +161,28 @@ def review_request(review, base_url):
     return subject, body + "\n", editor_url
 
 
-def submission_received(review, base_url=""):
+def certification_section(certify_url):
+    """The paragraph asking the submitter to confirm their address, or nothing at all.
+
+    Nothing is the normal case for a second paper: a certified address is never asked again,
+    and a paragraph saying "we already know" would be noise in every receipt.
+    """
+    if not certify_url:
+        return []
+    return [
+        "",
+        "If you would like the editorial board to know that this address works, confirm it",
+        "once here:",
+        "",
+        f"  {certify_url}",
+        "",
+        "It is optional and nothing waits for it. We keep your e-mail address only while this",
+        "submission is being handled: it is never shown on a page, never published, and never",
+        "part of the record.",
+    ]
+
+
+def submission_received(review, base_url="", certify_url=None):
     """The note a submitter gets: it is in review, and what happens next.
 
     Deliberately plain.  It confirms receipt, names the record, and says the decision
@@ -178,6 +204,7 @@ def submission_received(review, base_url=""):
          "",
          *[row for row in rows if row],
          "",
+         *certification_section(certify_url),
          "The editorial board will decide. If the manuscript is approved you will be told",
          "the decision by mail; manuscript submissions that are not approved for",
          "biohackathons are closed without a reply. Nothing else is needed from you now: if",
@@ -274,6 +301,36 @@ def ledger_section(ledger):
     body = json.dumps(record, indent=2)
     return ["", "Ledger record", "-" * 60, *where, "",
             *["  " + line for line in body.splitlines()], ""]
+
+
+def address_certified(review, certified_at=None):
+    """Tell the board that a submitter's address has been confirmed.
+
+    One line, and no address in it: the board already knows who submitted what from the
+    request mail, and this adds only the fact that the address reached a human.
+    """
+    title = review.get("title") or "(untitled)"
+    subject = f"[BioHackrXiv] submitter address confirmed: {title}"
+    rows = [
+        f"  Title:       {title}",
+        f"  Zenodo:      {review.get('record') or review.get('doi') or '(no record)'}",
+        f"  This PDF:    {review.get('doi') or '(no DOI yet)'}",
+        f"  Confirmed:   {certified_at or 'just now'}",
+    ]
+    if review.get("meeting_title"):
+        rows.append(f"  Meeting:     {review['meeting_title']}")
+    body = "\n".join(
+        ["The submitter of this paper has confirmed that their e-mail address works.",
+         "",
+         *rows,
+         "",
+         "Nothing was waiting for this: the submission is where it was. It is a signal, not a",
+         "decision -- an address that never confirms is worth weighing, and one that does has",
+         "reached a person.",
+         "",
+         "-- ",
+         SIGNATURE])
+    return subject, body + "\n"
 
 
 def decision(review, *, comment=None, base_url="", decided_at=None, ledger=None):

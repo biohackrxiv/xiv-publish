@@ -27,6 +27,7 @@ import json
 import os
 import re
 import sqlite3
+import secrets
 import sys
 from pathlib import Path
 
@@ -81,6 +82,31 @@ CREATE INDEX IF NOT EXISTS versions_by_paper ON versions(paper_id, id);
 -- A review can be decided again -- a rejection is not a tombstone, and the board may
 -- change its mind after a revision or without one.  So the decisions are their own
 -- rows: the reviews row holds the current state, and this holds how it got there.
+-- Addresses the service has been given, and whether their owner has confirmed that they
+-- exist.  Certification is parallel to the submission: nothing waits for it, the board is
+-- told when it happens, and a certified address is never asked again.  The address is here
+-- because a submission needs it; it is never rendered on a page.
+CREATE TABLE IF NOT EXISTS emails (
+    id            INTEGER PRIMARY KEY,
+    address       TEXT NOT NULL UNIQUE,   -- normalised: lower case, trimmed
+    created_at    TEXT NOT NULL,
+    certified_at  TEXT,
+    last_link_sent_at TEXT,
+    links_sent    INTEGER NOT NULL DEFAULT 0
+);
+
+-- A certification link is a bearer token: single use, with its own expiry, stored as a hash
+-- so that the database never holds a working link.
+CREATE TABLE IF NOT EXISTS email_certifications (
+    id          INTEGER PRIMARY KEY,
+    email_id    INTEGER NOT NULL REFERENCES emails(id),
+    review_id   INTEGER REFERENCES reviews(id),
+    token_hash  TEXT NOT NULL UNIQUE,
+    created_at  TEXT NOT NULL,
+    expires_at  TEXT NOT NULL,
+    used_at     TEXT
+);
+
 -- Every render the preview service performs.  "How long does a preview take" should be
 -- a question with an answer rather than an impression, and the answer has to survive a
 -- restart of the container: the work directory does not.
@@ -259,6 +285,16 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+def _normalise_address(address):
+    """One mailbox, one row: "Pat@Example.org " and "pat@example.org" are the same person,
+    and certifying one certifies the other."""
+    return (address or "").strip().lower()
+
+
+def _hash_token(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 class Store:
     @staticmethod
     def default_path(sandbox=False):
@@ -309,6 +345,7 @@ class Store:
             ("reviews", "spam", "TEXT"),
             ("reviews", "spam_reasons", "TEXT"),
             ("reviews", "meeting_title", "TEXT"),
+            ("email_certifications", "review_id", "INTEGER"),
         ):
             present = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
             if column not in present:
@@ -719,9 +756,114 @@ class Store:
             "created_at": None, "decided_at": None, "decision": None, "comment": None,
         }
 
+    def review_by_id(self, review_id):
+        row = self.db.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        return dict(row) if row else None
+
     def review(self, token):
         row = self.db.execute("SELECT * FROM reviews WHERE token = ?", (token,)).fetchone()
         return dict(row) if row else None
+
+    # -- addresses and their certification ------------------------------------
+    #
+    # Normalised, because "Pat@Example.org " and "pat@example.org" are one mailbox and a
+    # certification of one is a certification of the other.
+
+    def email(self, address):
+        normalised = _normalise_address(address)
+        if not normalised:
+            return None
+        row = self.db.execute("SELECT * FROM emails WHERE address = ?", (normalised,)).fetchone()
+        if row:
+            return dict(row)
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        self.db.execute("INSERT INTO emails (address, created_at) VALUES (?, ?)",
+                        (normalised, now))
+        self.db.commit()
+        return self.email(normalised)
+
+    def email_certified(self, address):
+        entry = self.email(address)
+        return bool(entry and entry.get("certified_at"))
+
+    def certification_link(self, address, *, days=30, review_id=None):
+        """A fresh single-use token for this address, or None if it is already certified.
+
+        None is the whole point: a certified address is never asked again, and the caller
+        uses that to leave the paragraph out of the receipt.
+        """
+        entry = self.email(address)
+        if entry is None or entry.get("certified_at"):
+            return None
+        token = secrets.token_urlsafe(32)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        self.db.execute(
+            """INSERT INTO email_certifications
+                   (email_id, review_id, token_hash, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (entry["id"], review_id, _hash_token(token),
+             now.isoformat(timespec="seconds"),
+             (now + datetime.timedelta(days=days)).isoformat(timespec="seconds")))
+        self.db.execute("UPDATE emails SET links_sent = links_sent + 1, last_link_sent_at = ? "
+                        "WHERE id = ?", (now.isoformat(timespec="seconds"), entry["id"]))
+        self.db.commit()
+        return token
+
+    def confirm_certification(self, token):
+        """Answer {address, first_time, doi?} for a used token, or None.
+
+        `first_time` is what keeps the board's mailbox quiet: a second click on a link that
+        already worked certifies nothing new and mails nobody.
+        """
+        if not token:
+            return None
+        row = self.db.execute("SELECT * FROM email_certifications WHERE token_hash = ?",
+                              (_hash_token(token),)).fetchone()
+        if row is None:
+            return None
+        entry = self.db.execute("SELECT * FROM emails WHERE id = ?", (row["email_id"],)).fetchone()
+        if entry is None:
+            return None
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if row["expires_at"] and datetime.datetime.fromisoformat(row["expires_at"]) < now:
+            return None
+        first_time = not entry["certified_at"]
+        if first_time:
+            self.db.execute("UPDATE emails SET certified_at = ? WHERE id = ?",
+                            (now.isoformat(timespec="seconds"), entry["id"]))
+        self.db.execute("UPDATE email_certifications SET used_at = ? WHERE id = ?",
+                        (now.isoformat(timespec="seconds"), row["id"]))
+        self.db.commit()
+        return {"address": entry["address"], "first_time": first_time,
+                "review_id": row["review_id"],
+                "certified_at": (entry["certified_at"] or
+                                 now.isoformat(timespec="seconds"))}
+
+    def peek_certification(self, token):
+        """What a link would do, without doing it: a page must be safe to open.
+
+        Mail filters fetch every link in a message; if looking at a link certified an address,
+        the certification would mean nothing.
+        """
+        if not token:
+            return None
+        row = self.db.execute("SELECT * FROM email_certifications WHERE token_hash = ?",
+                              (_hash_token(token),)).fetchone()
+        if row is None:
+            return None
+        # A used link is spent: the page may say so, but it certifies nothing new.
+        if row["used_at"]:
+            return {"valid": False, "used": True, "certified": True, "first_time": False}
+        now = datetime.datetime.now(datetime.timezone.utc)
+        try:
+            expired = datetime.datetime.fromisoformat(row["expires_at"]) < now
+        except (TypeError, ValueError):
+            expired = False
+        entry = self.db.execute("SELECT * FROM emails WHERE id = ?",
+                                (row["email_id"],)).fetchone()
+        return {"valid": not expired, "used": False,
+                "certified": bool(entry and entry["certified_at"]),
+                "first_time": not (entry and entry["certified_at"])}
 
     def record_render(self, repository, seconds, outcome, *, started_at=None,
                       paper_id=None, pdf_bytes=None, pages=None, error=None):

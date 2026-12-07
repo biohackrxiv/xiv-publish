@@ -560,7 +560,14 @@ def cmd_review_request(args):
         data = store.to_json(review)
         data["deposit_action"] = args.deposit_action
     url_path = f"/editor/{data['token']}/{data['doi']}"
-    subject, body, editor_url = notices.review_request(data, args.base_url)
+    # The receipt asks the submitter to confirm their address -- but only if nobody has.
+    certify_token = store.certification_link(data.get("submitter_email"), days=args.certify_days) \
+        if data.get("submitter_email") and not args.dry_run else None
+    certify_url = f"{args.base_url}/certify/{certify_token}" if certify_token else None
+
+    subject, body, editor_url = notices.review_request(data, args.base_url,
+                                                       address_certified=store.email_certified(
+                                                           data.get("submitter_email")))
     # The board is asked; the submitter is not, until there is a decision.
     recipients = list(args.mail_to) if args.mail_to else [
         os.environ.get("EDITOR_EMAIL", "pat01@thebird.nl")
@@ -571,7 +578,7 @@ def cmd_review_request(args):
     receipt = None
     if data.get("submitter_email"):
         received_subject, received_body, to = notices.submission_received(
-            data, args.base_url)
+            data, args.base_url, certify_url=certify_url)
         receipt = _send(received_subject, received_body, [to], dry_run=args.dry_run)
     json.dump(
         {
@@ -579,6 +586,7 @@ def cmd_review_request(args):
             "doi": data["doi"],
             "url_path": url_path,
             "editor_url": editor_url,
+            "certify_url": certify_url,
             "status": data["status"],
             "subject": subject,
             "body": body if args.show_body else None,
@@ -956,6 +964,60 @@ def cmd_render(args):
     return 0
 
 
+def cmd_certify(args):
+    """Addresses and their confirmation.
+
+        certify --link ADDRESS     a single-use link for that address, or nothing if it is
+                                   already certified (which is why a receipt has no link)
+        certify --confirm TOKEN    confirm, answering whether this was the first time
+        certify --status ADDRESS   what we know
+    """
+    store = Store(args.store, sandbox=args.sandbox)
+    if args.peek:
+        result = store.peek_certification(args.peek)
+        if result is None:
+            print("no such link", file=sys.stderr)
+            return 3
+        json.dump({"peek": result}, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+    if args.confirm:
+        result = store.confirm_certification(args.confirm)
+        if result is None:
+            print("that link is not valid any more", file=sys.stderr)
+            return 3
+        # The board hears about a *first* confirmation only: a second click, or a second
+        # paper from the same address, must not mail them again.
+        notified = None
+        if args.notify and result["first_time"] and result.get("review_id"):
+            review = store.review_by_id(result["review_id"])
+            if review:
+                data = store.to_json(review)
+                subject, body = notices.address_certified(data, result["certified_at"])
+                recipients = [os.environ.get("EDITOR_EMAIL", "pat01@thebird.nl")]
+                notified = _send(subject, body, recipients, dry_run=args.dry_run)
+        json.dump({"certification": result, "notified": notified is not None}, sys.stdout,
+                  indent=2)
+        sys.stdout.write("\n")
+        return 0
+    if not args.address:
+        print("certify needs --address (with --link/--status), --peek TOKEN or --confirm TOKEN",
+              file=sys.stderr)
+        return 2
+    entry = store.email(args.address)
+    if args.link:
+        token = store.certification_link(args.address)
+        json.dump({"address": entry["address"], "certified": bool(entry.get("certified_at")),
+                   "token": token}, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+    json.dump({"address": entry["address"], "certified": bool(entry.get("certified_at")),
+               "certified_at": entry.get("certified_at"),
+               "links_sent": entry.get("links_sent", 0)}, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
 def cmd_retire(args):
     """Mark a version as no longer existing, and withdraw it from the ledger."""
     store = Store(args.store, sandbox=args.sandbox)
@@ -1284,6 +1346,24 @@ def main(argv=None):
     mail_cmd.add_argument("--dry-run", action="store_true", help="say what would be sent")
     mail_cmd.set_defaults(func=cmd_mail)
 
+    certify_cmd = commands.add_parser(
+        "certify", help="a single-use link that confirms a submitter's address")
+    certify_cmd.add_argument("--address", help="the address to make a link for, or to ask about")
+    certify_cmd.add_argument("--link", action="store_true",
+                             help="mint a link (nothing if the address is already certified)")
+    certify_cmd.add_argument("--peek", metavar="TOKEN",
+                             help="what a link would do, without spending it")
+    certify_cmd.add_argument("--status", action="store_true",
+                             help="what we know about the address (the default)")
+    certify_cmd.add_argument("--confirm", help="confirm with a token from such a link")
+    certify_cmd.add_argument("--notify", action="store_true",
+                             help="with --confirm: tell the board, once, if this is a first "
+                                  "confirmation")
+    certify_cmd.add_argument("--store", help="the submissions database")
+    certify_cmd.add_argument("--dry-run", action="store_true",
+                             help="say what would be sent, and send nothing")
+    certify_cmd.set_defaults(func=cmd_certify)
+
     render_cmd = commands.add_parser(
         "render", help="record what a preview took, or print the last one")
     render_cmd.add_argument("--record", action="store_true",
@@ -1317,6 +1397,8 @@ def main(argv=None):
                                   f"(default: {meetings.UNKNOWN})")
     request_cmd.add_argument("--to", dest="mail_to", action="append", metavar="ADDR")
     request_cmd.add_argument("--show-body", action="store_true", help="include the message text")
+    request_cmd.add_argument("--certify-days", type=int, default=30,
+                             help="how long a confirmation link stays usable (default 30)")
     request_cmd.add_argument("--dry-run", action="store_true", help="do not send")
     request_cmd.add_argument("--store")
     request_cmd.set_defaults(func=cmd_review_request)

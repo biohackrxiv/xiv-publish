@@ -262,3 +262,41 @@ class DecisionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CertificationTest(unittest.TestCase):
+    """Confirming that a submitter's address reaches a person.
+
+    Parallel to the submission: nothing waits for it, it is asked once per *address* rather
+    than once per paper, and the board hears about a first confirmation only.
+    """
+
+    def test_the_receipt_asks_only_when_there_is_a_link_to_give(self):
+        review = {"title": "A paper", "doi": "10.5281/zenodo.2",
+                  "record": "https://zenodo.org/records/2",
+                  "submitter_email": "you@example.org",
+                  "submitted_at": "2026-12-07T06:00:00Z"}
+        _, with_link, _ = notices.submission_received(
+            review, "https://preview.example.org",
+            certify_url="https://preview.example.org/certify/TOKEN")
+        self.assertIn("/certify/TOKEN", with_link)
+        self.assertIn("only while this", with_link.replace("\n", " "))
+        _, without, _ = notices.submission_received(review, "https://preview.example.org")
+        self.assertNotIn("confirm it", without)
+
+    def test_the_board_is_told_without_being_shown_the_address(self):
+        review = {"title": "A paper", "doi": "10.5281/zenodo.2",
+                  "record": "https://zenodo.org/records/2",
+                  "submitter_email": "you@example.org"}
+        subject, body = notices.address_certified(review, "2026-12-07T06:30:00+00:00")
+        self.assertIn("address confirmed", subject)
+        self.assertIn("10.5281/zenodo.2", body)
+        self.assertNotIn("you@example.org", body)
+
+    def test_the_request_mail_says_whether_the_address_is_confirmed(self):
+        review = {"title": "A paper", "doi": "10.5281/zenodo.2", "token": "t",
+                  "submitter_email": "you@example.org", "submitted_at": "2026-12-07T06:00:00Z"}
+        _, claimed, _ = notices.review_request(review, "", address_certified=False)
+        self.assertIn("claimed only", claimed)
+        _, confirmed, _ = notices.review_request(review, "", address_certified=True)
+        self.assertIn("confirmed by its owner", confirmed)
