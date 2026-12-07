@@ -303,7 +303,8 @@ def ledger_section(ledger):
             *["  " + line for line in body.splitlines()], ""]
 
 
-def decision(review, *, comment=None, base_url="", decided_at=None, ledger=None):
+def decision(review, *, comment=None, base_url="", decided_at=None, ledger=None,
+             reviewer=None):
     """The message that says what the board decided.
 
     When it says something different from last time, it says that too: a reader who
@@ -326,6 +327,10 @@ def decision(review, *, comment=None, base_url="", decided_at=None, ledger=None)
         + (review.get("decided_at") or decided_at or
            datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")),
     ]
+    # Who decided: the board's copy says so, the submitter's does not (see
+    # decision_to_submitter, which composes from scratch rather than from this).
+    if reviewer:
+        rows.append(f"  {'Decided by:':<12} {reviewer.strip()}")
     comment_lines = [
         "  " + line for line in (comment or "").strip().splitlines()
     ] or ["  (none)"]

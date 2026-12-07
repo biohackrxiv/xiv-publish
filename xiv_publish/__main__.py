@@ -414,6 +414,7 @@ def cmd_review_show(args):
     # the page that accepts or rejects is where it belongs -- beside the spam statement, not
     # in another mail to the board.
     review["address_certified"] = store.email_certified(review.get("submitter_email"))
+    review["last_decision"] = store.last_decision(review["id"])
     json.dump(review, sys.stdout, indent=2)
     sys.stdout.write("\n")
     return 0
@@ -651,7 +652,8 @@ def cmd_review_decide(args):
                     decision=args.decision, comment=args.comment,
                     decided_at=datetime.datetime.now(datetime.timezone.utc)
                     .isoformat(timespec="seconds"))
-        subject, body = notices.decision(data, comment=args.comment, base_url=args.base_url)
+        subject, body = notices.decision(data, comment=args.comment, base_url=args.base_url,
+                                         reviewer=args.reviewer)
         json.dump({"dry_run": True, "would_record": {k: data[k] for k in
                    ("status", "decision", "decided_at", "comment", "doi")},
                    "subject": subject, "body": body,
@@ -660,7 +662,8 @@ def cmd_review_decide(args):
         return 0
     try:
         review = store.decide_review(args.token, args.decision, args.comment,
-                                     replace=getattr(args, "replace", False))
+                                     replace=getattr(args, "replace", False),
+                                     reviewer=args.reviewer)
     except KeyError as error:
         print(str(error), file=sys.stderr)
         return 2
@@ -695,8 +698,10 @@ def cmd_review_decide(args):
             )
         except (ledger.LedgerError, OSError) as error:
             ledger_result = {"error": str(error)}
+    # `reviewer` goes to the board's copy and nowhere else: the submitter's mail is about
+    # their paper, not about which board member answered.
     subject, body = notices.decision(data, comment=args.comment, base_url=args.base_url,
-                                     ledger=ledger_result)
+                                     ledger=ledger_result, reviewer=args.reviewer)
     # Two messages, never one with two recipients: the board hears what was decided, the
     # submitter hears what it means for their paper.  Nobody is copied to anybody.
     board = list(args.mail_to) if args.mail_to else [
@@ -1408,6 +1413,8 @@ def main(argv=None):
         "review-decide", help="accept or reject a paper and mail the decision")
     decide_cmd.add_argument("token")
     decide_cmd.add_argument("decision", choices=("accept", "reject"))
+    decide_cmd.add_argument("--reviewer", metavar="NAME",
+                            help="who on the board decided (recorded, and shown to the board)")
     decide_cmd.add_argument("--comment")
     decide_cmd.add_argument("--base-url", default="")
     decide_cmd.add_argument("--to", dest="mail_to", action="append", metavar="ADDR")

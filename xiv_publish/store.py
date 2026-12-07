@@ -130,7 +130,10 @@ CREATE TABLE IF NOT EXISTS decisions (
     decision   TEXT    NOT NULL,
     status     TEXT    NOT NULL,
     comment    TEXT,
-    decided_at TEXT    NOT NULL
+    decided_at TEXT    NOT NULL,
+    -- Which member of the board decided.  A decision is somebody's, and the board's own copy
+    -- of the mail should say whose; the submitter's copy never does.
+    reviewer   TEXT
 );
 
 CREATE INDEX IF NOT EXISTS decisions_by_review ON decisions(review_id, id);
@@ -346,6 +349,7 @@ class Store:
             ("reviews", "spam_reasons", "TEXT"),
             ("reviews", "meeting_title", "TEXT"),
             ("email_certifications", "review_id", "INTEGER"),
+            ("decisions", "reviewer", "TEXT"),
         ):
             present = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
             if column not in present:
@@ -925,7 +929,7 @@ class Store:
         self.db.commit()
         return self.review(token)
 
-    def decide_review(self, token, decision, comment=None, *, replace=False):
+    def decide_review(self, token, decision, comment=None, *, replace=False, reviewer=None):
         """Record an editorial decision, or replace the current one.
 
         The first decision is granted by the UPDATE ... WHERE status = 'pending', so
@@ -959,9 +963,10 @@ class Store:
         if cursor.rowcount == 0:
             raise ValueError(f"this paper was already {current['status']}")
         self.db.execute(
-            "INSERT INTO decisions (review_id, decision, status, comment, decided_at)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (current["id"], decision, status, comment, stamp),
+            "INSERT INTO decisions (review_id, decision, status, comment, decided_at, reviewer)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (current["id"], decision, status, comment, stamp,
+             (reviewer or "").strip() or None),
         )
         self.db.commit()
         return self.review(token)
@@ -1017,9 +1022,16 @@ class Store:
         self.db.commit()
         return self.review(token)
 
+    def last_decision(self, review_id):
+        """The most recent decision and who made it, or None while the review is open."""
+        row = self.db.execute(
+            "SELECT decision, status, comment, decided_at, reviewer FROM decisions"
+            " WHERE review_id = ? ORDER BY id DESC LIMIT 1", (review_id,)).fetchone()
+        return dict(row) if row else None
+
     def decisions_for(self, review_id):
         rows = self.db.execute(
-            "SELECT decision, status, comment, decided_at FROM decisions"
+            "SELECT decision, status, comment, decided_at, reviewer FROM decisions"
             " WHERE review_id = ? ORDER BY id", (review_id,)).fetchall()
         return [dict(row) for row in rows]
 

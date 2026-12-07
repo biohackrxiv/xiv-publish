@@ -291,3 +291,28 @@ class CertificationTest(unittest.TestCase):
         self.assertIn("claimed only", claimed)
         _, confirmed, _ = notices.review_request(review, "", address_certified=True)
         self.assertIn("confirmed by its owner", confirmed)
+
+
+class ReviewerNameTest(unittest.TestCase):
+    """A decision is somebody's.  The board's copy says whose; the submitter's does not."""
+
+    REVIEW = {"title": "A paper", "doi": "10.5281/zenodo.2", "token": "t",
+              "submitter_email": "you@example.org", "status": "accepted",
+              "record": "https://zenodo.org/records/2", "pdf_sha256": "a" * 64,
+              "submitted_at": "2026-12-07T06:00:00Z"}
+
+    def test_the_board_is_told_who_decided(self):
+        _, body = notices.decision(self.REVIEW, comment="fine", base_url="",
+                                   reviewer="Pjotr Prins")
+        self.assertIn("Decided by:", body)
+        self.assertIn("Pjotr Prins", body)
+
+    def test_the_submitter_is_not(self):
+        _, body = notices.decision_to_submitter(self.REVIEW, comment="fine", base_url="")
+        self.assertNotIn("Pjotr Prins", body)
+        self.assertNotIn("Decided by", body)
+
+    def test_a_decision_without_a_name_says_nothing_rather_than_nothing_at_all(self):
+        _, body = notices.decision(self.REVIEW, comment="fine", base_url="", reviewer=None)
+        self.assertNotIn("Decided by:", body)
+        self.assertIn("Decision:", body)
