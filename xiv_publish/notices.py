@@ -176,9 +176,8 @@ def certification_section(certify_url):
         "",
         f"  {certify_url}",
         "",
-        "It is optional and nothing waits for it. We keep your e-mail address only while this",
-        "submission is being handled: it is never shown on a page, never published, and never",
-        "part of the record.",
+        "We keep your e-mail address only while this submission is being handled: it is never",
+        "shown on a page, never published, and never part of the record.",
     ]
 
 
