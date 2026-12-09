@@ -34,7 +34,7 @@ digraph bhxiv {
     graph [rankdir=TB, splines=true, nodesep=0.30, ranksep=0.50,
            fontname="Helvetica", fontsize=11, pad=0.3, newrank=true,
            labelloc="t", labeljust="l",
-           label="BioHackrXiv: from a paper repository to a published, reviewed, listed preprint\nthick = the ordinary path    dashed = a repair    green pages and the database belong to the preview service; blue and pale boxes are xiv-publish"];
+           label="BioHackrXiv: from a paper repository to a published, reviewed, listed preprint\nthe five steps a submitter sees: Git repository · Render PDF · Deposit · Submit · Confirm e-mail\nthick = the ordinary path    dashed = a repair    green pages and the database belong to the preview service; blue and pale boxes are xiv-publish"];
 
     node [fontname="Helvetica", fontsize=10, shape=box, style="rounded,filled",
           fillcolor="#eef3f8", color="#34495e", penwidth=1.1];
